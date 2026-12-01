@@ -1,0 +1,35 @@
+{
+  "id": "com.iusedevuanbtw.chatutils",
+  "name": "Chat Utils",
+  "version": "1.0.0",
+  "description": "Tag all members and purge own messages in one or all chats",
+  "author": "iusedevuanbtw",
+  "api": 1,
+  "runtime": "js",
+  "main": "main.js",
+  "files": ["main.js"],
+  "permissions": [
+    "messages.read",
+    "messages.send",
+    "messages.manage",
+    "ui",
+    "telegram.api"
+  ],
+  "minClient": "1.0.22",
+  "settings": [
+    {
+      "key": "tagText",
+      "type": "string",
+      "title": "Default tag text",
+      "default": "Общий сбор"
+    },
+    {
+      "key": "chunkSize",
+      "type": "int",
+      "title": "Mentions per message",
+      "min": 1,
+      "max": 15,
+      "default": 5
+    }
+  ]
+}
