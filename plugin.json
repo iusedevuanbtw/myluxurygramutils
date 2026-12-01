@@ -1,7 +1,7 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tag all members and purge own messages in one or all chats",
   "author": "iusedevuanbtw",
   "api": 1,
@@ -10,8 +10,6 @@
   "files": ["main.js"],
   "permissions": [
     "messages.read",
-    "messages.send",
-    "messages.modify",
     "messages.manage",
     "ui",
     "telegram.api"
