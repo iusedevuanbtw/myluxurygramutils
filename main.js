@@ -176,11 +176,12 @@ async function resolveInputPeer(peer) {
 
 function extractSentMsgId(res) {
   if (!res) return null;
-  if (res.id) return res.id;
+  if (typeof res === "number" || typeof res === "string") return Number(res);
+  if (res.id) return Number(res.id);
   if (Array.isArray(res.updates)) {
     for (const u of res.updates) {
-      if (u && u.message && u.message.id) return u.message.id;
-      if (u && u.id) return u.id;
+      if (u && u.message && u.message.id) return Number(u.message.id);
+      if (u && u.id) return Number(u.id);
     }
   }
   return null;
@@ -233,6 +234,7 @@ function ensureOutboxPoller() {
 
     for (const [peerKey, entry] of pendingTempMessages.entries()) {
       try {
+        if (!entry.inputPeer) continue;
         const res = await lux.api.call("messages.getPeerDialogs", {
           peers: [{ _: "inputDialogPeer", peer: entry.inputPeer }]
         });
@@ -258,54 +260,59 @@ async function handleTempMessage(peer, rawArgs, replyTo) {
     const secretText = match[2].trim();
     if (!secretText) return;
 
-    const resolved = await resolveInputPeer(peer);
-    const params = {
-      peer: resolved.inputPeer,
-      message: secretText,
-      entities: [
-        {
-          _: "messageEntitySpoiler",
-          offset: 0,
-          length: secretText.length
-        }
-      ],
-      random_id: Math.floor(Math.random() * 2147483647) + 1
+    const spoilerEntities = [
+      { type: "spoiler", offset: 0, length: secretText.length }
+    ];
+
+    const sendOpts = {
+      peer: peer.id,
+      text: secretText,
+      entities: spoilerEntities
     };
+    if (replyTo) sendOpts.replyTo = Number(replyTo);
 
-    if (replyTo) {
-      params.reply_to = {
-        _: "inputReplyToMessage",
-        reply_to_msg_id: Number(replyTo)
-      };
-    }
+    const sentRes = await lux.messages.send(sendOpts);
+    let msgId = extractSentMsgId(sentRes);
 
-    const res = await lux.api.call("messages.sendMessage", params);
-    let msgId = extractSentMsgId(res);
     if (!msgId) {
-      await sleep(200);
-      const recent = await lux.messages.history(peer.id, { limit: 3 });
+      await sleep(250);
+      const recent = await lux.messages.history(peer.id, { limit: 5 });
       const mine = recent.find((m) => m.out && m.text === secretText);
-      if (mine) msgId = mine.id;
+      if (mine) msgId = Number(mine.id);
     }
 
     if (!msgId) {
-      lux.ui.toast("Не удалось отследить ID сообщения");
+      lux.ui.toast("Сообщение ушло, но ID не найден");
       return;
     }
 
+    try {
+      await lux.messages.edit(peer.id, msgId, {
+        text: secretText,
+        entities: spoilerEntities
+      });
+    } catch (_) {}
+
     if (peer.type === "user") {
       const peerKey = String(peer.id);
-      const entry = pendingTempMessages.get(peerKey) || { inputPeer: resolved.inputPeer, items: [] };
-      entry.items.push({ msgId: Number(msgId), seconds, started: false });
+      let inputPeer = null;
+      try {
+        const resolved = await resolveInputPeer(peer);
+        inputPeer = resolved.inputPeer;
+      } catch (_) {}
+
+      const entry = pendingTempMessages.get(peerKey) || { inputPeer, items: [] };
+      if (inputPeer) entry.inputPeer = inputPeer;
+      entry.items.push({ msgId, seconds, started: false });
       pendingTempMessages.set(peerKey, entry);
-      ensureOutboxPoller();
+      if (inputPeer) ensureOutboxPoller();
       lux.ui.toast(`Спойлер ушёл: сгорит через ${seconds}с после прочтения`);
     } else {
       scheduleDelete(peer.id, msgId, seconds);
-      lux.ui.toast(`Спойлер ушёл (в группе таймер сразу: ${seconds}с)`);
+      lux.ui.toast(`Спойлер ушёл (таймер ${seconds}с)`);
     }
   } catch (e) {
-    console.error(e);
+    console.error("temp error:", e);
     lux.ui.toast(`Ошибка /temp: ${e && e.message ? e.message : e}`);
   }
 }
