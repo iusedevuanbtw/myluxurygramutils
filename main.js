@@ -1,6 +1,4 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const msgCache = new Map();
-const MAX_CACHE = 2500;
 
 function getMutedSet() {
   const raw = lux.storage.get("mutedUsers");
@@ -9,24 +7,6 @@ function getMutedSet() {
 
 function saveMutedSet(set) {
   lux.storage.set("mutedUsers", [...set]);
-}
-
-function cacheMessage(m) {
-  if (!m || !m.peer || !m.id) return;
-  const key = `${m.peer.id}:${m.id}`;
-  if (msgCache.size >= MAX_CACHE) {
-    const firstKey = msgCache.keys().next().value;
-    msgCache.delete(firstKey);
-  }
-  msgCache.set(key, {
-    id: m.id,
-    peer: m.peer,
-    from: m.from,
-    text: m.text || "",
-    hasMedia: m.hasMedia,
-    media: m.media,
-    out: m.out
-  });
 }
 
 function buildInputPeerFromEntity(entity) {
@@ -133,7 +113,7 @@ async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
   }
 
   const targetId = /^\d+$/.test(raw) ? raw : null;
-  if (!targetId) throw new Error("Укажи @username, ID или вызови из меню сообщения");
+  if (!targetId) throw new Error("Ответь на сообщение юзера или укажи @username / ID");
 
   try {
     const chatInfo = lux.chats.get(targetId);
@@ -222,6 +202,30 @@ async function showWhoisDialog(inputUser) {
   }
 }
 
+async function handleWhoisRequest(peer, args, replyTo) {
+  try {
+    let target = (args || "").trim();
+
+    if (!target && replyTo && peer) {
+      const replied = await lux.messages.get(peer.id, replyTo);
+      if (replied && replied.from) {
+        target = String(replied.from.id);
+      } else if (peer.type === "user") {
+        target = String(peer.id);
+      }
+    }
+
+    if (!target && peer && peer.type === "user") {
+      target = String(peer.id);
+    }
+
+    const inputUser = await resolveInputUser(target, peer);
+    await showWhoisDialog(inputUser);
+  } catch (e) {
+    lux.ui.toast(`Ошибка /whois: ${e && e.message ? e.message : e}`);
+  }
+}
+
 async function getChatUsers(peer, resolved) {
   const me = lux.account.me();
   const map = new Map();
@@ -299,8 +303,16 @@ async function purgePeerMessages(peerId, myId, maxCount = Infinity) {
   return totalDeleted;
 }
 
+lux.on("beforeSend", ({ peer, text, replyTo }) => {
+  const trimmed = (text || "").trim();
+  if (trimmed === "/whois" || trimmed.startsWith("/whois ")) {
+    const args = trimmed.slice(6).trim();
+    handleWhoisRequest(peer, args, replyTo);
+    return false;
+  }
+});
+
 lux.on("message", ({ message }) => {
-  cacheMessage(message);
   if (!message || message.out || !message.peer) return;
   if (message.peer.type === "user") {
     const muted = getMutedSet();
@@ -308,78 +320,6 @@ lux.on("message", ({ message }) => {
       try {
         lux.messages.remove(message.peer.id, [message.id], { revoke: true });
       } catch (_) {}
-    }
-  }
-});
-
-lux.on("messageEdited", async ({ message }) => {
-  try {
-    if (!message || message.out) return;
-    const me = lux.account.me();
-    if (String(message.peer.id) === String(me.id)) return;
-
-    const key = `${message.peer.id}:${message.id}`;
-    const prev = msgCache.get(key);
-    cacheMessage(message);
-
-    if (!lux.settings.get("antiEdit") || !prev) return;
-    if (prev.text === (message.text || "")) return;
-
-    try {
-      lux.ui.decorateMessage({ peer: message.peer.id, id: message.id, text: "edited" });
-    } catch (_) {}
-
-    const sender = message.from ? `${message.from.title} (${message.from.id})` : "Unknown";
-    const chatTitle = message.peer.title || message.peer.id;
-    const logText =
-      `[Anti-Edit] ${chatTitle}\n` +
-      `От: ${sender}\n` +
-      `Было: ${prev.text || "<медиа>"}\n` +
-      `Стало: ${message.text || "<медиа>"}`;
-
-    await lux.messages.send({ peer: me.id, text: logText });
-  } catch (e) {
-    console.error("antiEdit error:", e);
-  }
-});
-
-lux.on("messageDeleted", async ({ message }) => {
-  try {
-    if (!lux.settings.get("antiDelete") || !message || message.out) return;
-    const me = lux.account.me();
-    if (String(message.peer.id) === String(me.id)) return;
-
-    const key = `${message.peer.id}:${message.id}`;
-    const cached = msgCache.get(key);
-    msgCache.delete(key);
-
-    const src = cached || message;
-    const text = src.text || (src.hasMedia && src.media ? `<медиа: ${src.media.type}>` : "");
-    if (!text) return;
-
-    const sender = src.from ? `${src.from.title} (${src.from.id})` : "Unknown";
-    const chatTitle = src.peer.title || src.peer.id;
-    const logText =
-      `[Anti-Delete] ${chatTitle}\n` +
-      `От: ${sender}\n` +
-      `Текст: ${text}`;
-
-    await lux.messages.send({ peer: me.id, text: logText });
-  } catch (e) {
-    console.error("antiDelete error:", e);
-  }
-});
-
-lux.ui.addCommand({
-  name: "whois",
-  description: "Full user profile info: /whois @username or /whois in DM",
-  async handler({ peer, args }) {
-    try {
-      const target = (args || "").trim() || (peer && peer.type === "user" ? peer.id : "");
-      const inputUser = await resolveInputUser(target, peer);
-      await showWhoisDialog(inputUser);
-    } catch (e) {
-      lux.ui.toast(`Ошибка /whois: ${e && e.message ? e.message : e}`);
     }
   }
 });

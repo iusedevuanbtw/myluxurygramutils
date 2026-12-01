@@ -1,8 +1,8 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.2.0",
-  "description": "Tag all, ghost ping, purge, anti-delete/edit, typewriter, whois and DM mute",
+  "version": "1.2.2",
+  "description": "Tag all, ghost ping, purge, typewriter, reply whois and DM mute",
   "author": "iusedevuanbtw",
   "api": 1,
   "runtime": "js",
@@ -11,6 +11,7 @@
   "permissions": [
     "messages.read",
     "messages.send",
+    "messages.modify",
     "messages.manage",
     "ui",
     "storage",
@@ -24,18 +25,6 @@
       "type": "string",
       "title": "Default tag text",
       "default": "Общий сбор"
-    },
-    {
-      "key": "antiDelete",
-      "type": "bool",
-      "title": "Log deleted messages to Saved Messages",
-      "default": true
-    },
-    {
-      "key": "antiEdit",
-      "type": "bool",
-      "title": "Log edited messages to Saved Messages",
-      "default": true
     }
   ]
 }
