@@ -4,16 +4,40 @@ async function resolveInputPeer(peer) {
   const idStr = String(peer.id);
   if (peer.type === "channel") {
     const channelId = Number(idStr.replace(/^-100/, ""));
-    const res = await lux.api.call("channels.getChannels", {
-      id: [{ _: "inputChannel", channel_id: channelId, access_hash: 0 }]
-    });
-    const ch = (res.chats || [])[0];
-    if (!ch || !ch.access_hash) throw new Error("Не удалось получить access_hash канала");
-    return {
-      inputChannel: { _: "inputChannel", channel_id: channelId, access_hash: ch.access_hash },
-      inputPeer: { _: "inputPeerChannel", channel_id: channelId, access_hash: ch.access_hash }
-    };
+    let offsetDate = 0;
+    let offsetId = 0;
+    let offsetPeer = { _: "inputPeerEmpty" };
+
+    for (let page = 0; page < 10; page++) {
+      const res = await lux.api.call("messages.getDialogs", {
+        offset_date: offsetDate,
+        offset_id: offsetId,
+        offset_peer: offsetPeer,
+        limit: 100,
+        hash: 0
+      });
+
+      const ch = (res.chats || []).find((c) => Number(c.id) === channelId && c.access_hash);
+      if (ch) {
+        return {
+          inputChannel: { _: "inputChannel", channel_id: channelId, access_hash: ch.access_hash },
+          inputPeer: { _: "inputPeerChannel", channel_id: channelId, access_hash: ch.access_hash }
+        };
+      }
+
+      const dialogs = res.dialogs || [];
+      const msgs = res.messages || [];
+      if (dialogs.length === 0 || msgs.length === 0) break;
+
+      const lastMsg = msgs[msgs.length - 1];
+      offsetDate = lastMsg.date || 0;
+      offsetId = lastMsg.id || 0;
+      await sleep(250);
+    }
+
+    throw new Error("Не удалось найти access_hash канала в диалогах");
   }
+
   if (peer.type === "chat") {
     const chatId = Math.abs(Number(idStr));
     return {
@@ -21,6 +45,7 @@ async function resolveInputPeer(peer) {
       inputPeer: { _: "inputPeerChat", chat_id: chatId }
     };
   }
+
   throw new Error("Команда /all работает только в группах");
 }
 
@@ -89,33 +114,38 @@ lux.ui.addCommand({
   description: "Tag all members in current chat",
   async handler({ peer, args }) {
     if (!peer) return;
-    const baseText = (args && args.trim()) || String(lux.settings.get("tagText") || "Общий сбор");
-    const chunkSize = Number(lux.settings.get("chunkSize") || 5);
+    try {
+      const baseText = (args && args.trim()) || String(lux.settings.get("tagText") || "Общий сбор");
+      const chunkSize = Number(lux.settings.get("chunkSize") || 5);
 
-    const resolved = await resolveInputPeer(peer);
-    const users = await getChatUsers(peer, resolved);
-    if (users.length === 0) {
-      lux.ui.toast("Участники не найдены");
-      return;
-    }
+      const resolved = await resolveInputPeer(peer);
+      const users = await getChatUsers(peer, resolved);
+      if (users.length === 0) {
+        lux.ui.toast("Участники не найдены");
+        return;
+      }
 
-    for (let i = 0; i < users.length; i += chunkSize) {
-      const slice = users.slice(i, i + chunkSize);
-      const message = `${baseText}${"\u2060".repeat(slice.length)}`;
-      const entities = slice.map((u, idx) => ({
-        _: "inputMessageEntityMentionName",
-        offset: baseText.length + idx,
-        length: 1,
-        user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash }
-      }));
+      for (let i = 0; i < users.length; i += chunkSize) {
+        const slice = users.slice(i, i + chunkSize);
+        const message = `${baseText}${"\u2060".repeat(slice.length)}`;
+        const entities = slice.map((u, idx) => ({
+          _: "inputMessageEntityMentionName",
+          offset: baseText.length + idx,
+          length: 1,
+          user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash }
+        }));
 
-      await lux.api.call("messages.sendMessage", {
-        peer: resolved.inputPeer,
-        message,
-        entities,
-        random_id: Math.floor(Math.random() * 2147483647) + 1
-      });
-      await sleep(400);
+        await lux.api.call("messages.sendMessage", {
+          peer: resolved.inputPeer,
+          message,
+          entities,
+          random_id: Math.floor(Math.random() * 2147483647) + 1
+        });
+        await sleep(400);
+      }
+    } catch (e) {
+      console.error(e);
+      lux.ui.toast(`Ошибка /all: ${e && e.message ? e.message : e}`);
     }
   }
 });
@@ -125,11 +155,17 @@ lux.ui.addCommand({
   description: "Delete all your messages in current chat",
   async handler({ peer }) {
     if (!peer) return;
-    const me = lux.account.me();
-    lux.ui.toast("Чистка чата запущена...");
-    const count = await purgePeerMessages(peer.id, me.id);
-    await sleep(1100);
-    lux.ui.toast(`Удалено сообщений: ${count}`);
+    try {
+      const me = lux.account.me();
+      lux.ui.toast("Чистка чата запущена...");
+      const count = await purgePeerMessages(peer.id, me.id);
+      await sleep(1100);
+      lux.ui.toast(`Удалено сообщений: ${count}`);
+    } catch (e) {
+      console.error(e);
+      await sleep(1100);
+      lux.ui.toast(`Ошибка /purge: ${e && e.message ? e.message : e}`);
+    }
   }
 });
 
@@ -137,18 +173,24 @@ lux.ui.addCommand({
   name: "purgeall",
   description: "Delete all your messages across all chats",
   async handler() {
-    const me = lux.account.me();
-    const chats = lux.chats.list({ limit: 500 });
-    lux.ui.toast(`Начинаю чистку ${chats.length} чатов...`);
+    try {
+      const me = lux.account.me();
+      const chats = lux.chats.list({ limit: 500 });
+      lux.ui.toast(`Начинаю чистку ${chats.length} чатов...`);
 
-    let total = 0;
-    for (const chat of chats) {
-      if (chat.type === "channel") continue;
-      total += await purgePeerMessages(chat.id, me.id);
-      await sleep(300);
+      let total = 0;
+      for (const chat of chats) {
+        if (chat.type === "channel") continue;
+        total += await purgePeerMessages(chat.id, me.id);
+        await sleep(300);
+      }
+
+      await sleep(1100);
+      lux.ui.toast(`Всего удалено: ${total}`);
+    } catch (e) {
+      console.error(e);
+      await sleep(1100);
+      lux.ui.toast(`Ошибка /purgeall: ${e && e.message ? e.message : e}`);
     }
-
-    await sleep(1100);
-    lux.ui.toast(`Всего удалено: ${total}`);
   }
 });
