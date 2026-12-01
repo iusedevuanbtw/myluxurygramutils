@@ -1,5 +1,19 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function buildInputPeerFromEntity(entity) {
+  if (!entity) return { _: "inputPeerEmpty" };
+  if (entity._ === "peerUser") {
+    return { _: "inputPeerUser", user_id: entity.user_id, access_hash: 0 };
+  }
+  if (entity._ === "peerChat") {
+    return { _: "inputPeerChat", chat_id: entity.chat_id };
+  }
+  if (entity._ === "peerChannel") {
+    return { _: "inputPeerChannel", channel_id: entity.channel_id, access_hash: 0 };
+  }
+  return { _: "inputPeerEmpty" };
+}
+
 async function resolveInputPeer(peer) {
   const idStr = String(peer.id);
   if (peer.type === "channel") {
@@ -26,7 +40,7 @@ async function resolveInputPeer(peer) {
       let offsetId = 0;
       let offsetPeer = { _: "inputPeerEmpty" };
 
-      for (let page = 0; page < 10; page++) {
+      for (let page = 0; page < 15; page++) {
         const res = await lux.api.call("messages.getDialogs", {
           folder_id: folderId,
           offset_date: offsetDate,
@@ -36,7 +50,8 @@ async function resolveInputPeer(peer) {
           hash: 0
         });
 
-        const ch = (res.chats || []).find((c) => String(c.id) === channelIdStr && c.access_hash);
+        const chats = res.chats || [];
+        const ch = chats.find((c) => String(c.id) === channelIdStr && c.access_hash);
         if (ch) {
           return {
             inputChannel: { _: "inputChannel", channel_id: ch.id, access_hash: ch.access_hash },
@@ -48,9 +63,18 @@ async function resolveInputPeer(peer) {
         const msgs = res.messages || [];
         if (dialogs.length === 0 || msgs.length === 0) break;
 
-        const lastMsg = msgs[msgs.length - 1];
-        offsetDate = lastMsg.date || 0;
-        offsetId = lastMsg.id || 0;
+        const lastDialog = dialogs[dialogs.length - 1];
+        const msgMap = new Map(msgs.map((m) => [String(m.id), m]));
+        const topMsg = msgMap.get(String(lastDialog.top_message)) || msgs[msgs.length - 1];
+
+        offsetDate = topMsg.date || 0;
+        offsetId = topMsg.id || 0;
+        const foundChat = chats.find((c) => lastDialog.peer && String(c.id) === String(lastDialog.peer.channel_id));
+        if (foundChat && foundChat.access_hash) {
+          offsetPeer = { _: "inputPeerChannel", channel_id: foundChat.id, access_hash: foundChat.access_hash };
+        } else {
+          offsetPeer = buildInputPeerFromEntity(lastDialog.peer);
+        }
         await sleep(250);
       }
     }
