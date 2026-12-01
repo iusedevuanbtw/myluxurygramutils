@@ -1,10 +1,32 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pendingTempMessages = new Map();
 const recentGroupMsgs = new Map();
+const parsedRosters = new Map();
+const activeParse = { running: false, abort: false };
 const MAX_GROUP_CACHE = 1500;
 let outboxPollTimer = null;
 
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+async function safeApiCall(method, params, retries = 3) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await lux.api.call(method, params);
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      const flood = msg.match(/FLOOD_WAIT_(\d+)/i);
+      if (flood && attempt < retries) {
+        const waitSec = parseInt(flood[1], 10);
+        if (waitSec <= 60) {
+          lux.ui.toast(`FloodWait ${waitSec}с (${method}), жду...`);
+          await sleep((waitSec + 1) * 1000);
+          continue;
+        }
+      }
+      throw e;
+    }
+  }
+}
 
 function strToUtf8Bytes(str) {
   const raw = unescape(encodeURIComponent(String(str)));
@@ -206,7 +228,7 @@ async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
   const cleanUsername = raw.replace(/^@/, "");
 
   if (cleanUsername && !/^\d+$/.test(cleanUsername)) {
-    const res = await lux.api.call("contacts.resolveUsername", { username: cleanUsername });
+    const res = await safeApiCall("contacts.resolveUsername", { username: cleanUsername });
     const u = (res.users || [])[0];
     if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
   }
@@ -217,14 +239,14 @@ async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
   try {
     const chatInfo = lux.chats.get(targetId);
     if (chatInfo && chatInfo.username) {
-      const res = await lux.api.call("contacts.resolveUsername", { username: chatInfo.username });
+      const res = await safeApiCall("contacts.resolveUsername", { username: chatInfo.username });
       const u = (res.users || []).find((x) => String(x.id) === targetId);
       if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
     }
   } catch (_) {}
 
   try {
-    const contacts = await lux.api.call("contacts.getContacts", { hash: 0 });
+    const contacts = await safeApiCall("contacts.getContacts", { hash: 0 });
     const u = (contacts.users || []).find((x) => String(x.id) === targetId);
     if (u && u.access_hash) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash };
   } catch (_) {}
@@ -233,14 +255,14 @@ async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
     try {
       const resolved = await resolveInputPeer(contextPeer);
       if (contextPeer.type === "channel") {
-        const part = await lux.api.call("channels.getParticipant", {
+        const part = await safeApiCall("channels.getParticipant", {
           channel: resolved.inputChannel,
           participant: { _: "inputPeerUser", user_id: Number(targetId), access_hash: 0 }
         });
         const u = (part.users || []).find((x) => String(x.id) === targetId);
         if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
       } else {
-        const full = await lux.api.call("messages.getFullChat", { chat_id: resolved.chatId });
+        const full = await safeApiCall("messages.getFullChat", { chat_id: resolved.chatId });
         const u = (full.users || []).find((x) => String(x.id) === targetId);
         if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
       }
@@ -248,7 +270,7 @@ async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
   }
 
   for (const folderId of [0, 1]) {
-    const res = await lux.api.call("messages.getDialogs", {
+    const res = await safeApiCall("messages.getDialogs", {
       folder_id: folderId,
       offset_date: 0,
       offset_id: 0,
@@ -268,7 +290,7 @@ async function resolveInputChannelByTarget(target) {
   const cleanUsername = raw.replace(/^@/, "");
 
   if (cleanUsername && !/^-?\d+$/.test(cleanUsername)) {
-    const res = await lux.api.call("contacts.resolveUsername", { username: cleanUsername });
+    const res = await safeApiCall("contacts.resolveUsername", { username: cleanUsername });
     const ch = (res.chats || []).find((c) => c.access_hash);
     if (ch) {
       return {
@@ -285,7 +307,7 @@ async function resolveInputChannelByTarget(target) {
     let offsetPeer = { _: "inputPeerEmpty" };
 
     for (let page = 0; page < 15; page++) {
-      const res = await lux.api.call("messages.getDialogs", {
+      const res = await safeApiCall("messages.getDialogs", {
         folder_id: folderId,
         offset_date: offsetDate,
         offset_id: offsetId,
@@ -357,10 +379,376 @@ async function resolveInputPeer(peer) {
   throw new Error("Неподдерживаемый тип чата");
 }
 
+function registerParsedUser(map, stats, u, sourceTag, myId) {
+  if (!u || !u.id) return;
+  const uid = String(u.id);
+  if (u.deleted) {
+    stats.deleted.add(uid);
+    return;
+  }
+  if (u.bot) {
+    stats.bots.add(uid);
+    return;
+  }
+  if (uid === String(myId)) return;
+
+  const existing = map.get(uid);
+  const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ").trim() || "Без имени";
+
+  if (!existing) {
+    map.set(uid, {
+      id: u.id,
+      access_hash: u.access_hash || 0,
+      isMin: Boolean(u.min),
+      username: u.username || "",
+      name: fullName,
+      premium: Boolean(u.premium),
+      status: u.status ? u.status._ : "",
+      sources: new Set([sourceTag])
+    });
+  } else {
+    existing.sources.add(sourceTag);
+    if (u.access_hash && (existing.isMin || !existing.access_hash)) {
+      existing.access_hash = u.access_hash;
+      existing.isMin = Boolean(u.min);
+    }
+    if (!existing.username && u.username) existing.username = u.username;
+    if (existing.name === "Без имени" && fullName !== "Без имени") existing.name = fullName;
+    if (u.premium) existing.premium = true;
+    if (u.status && u.status._) existing.status = u.status._;
+  }
+}
+
+async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
+  const silent = Boolean(opts.silent);
+  if (!peer || (peer.type !== "channel" && peer.type !== "chat")) {
+    throw new Error("Парсер работает в группах, супергруппах и каналах с комментариями");
+  }
+  if (activeParse.running) {
+    throw new Error("Парсер уже работает. Для остановки введи /parse stop");
+  }
+
+  activeParse.running = true;
+  activeParse.abort = false;
+
+  const me = lux.account.me();
+  const usersMap = new Map();
+  const stats = {
+    bots: new Set(),
+    deleted: new Set(),
+    scannedMsgs: 0,
+    reactMsgsChecked: 0,
+    pollsChecked: 0,
+    linkedSwitched: false,
+    participantsCount: null,
+    isHidden: false
+  };
+
+  try {
+    const resolved = await resolveInputPeer(peer);
+    let targetPeer = resolved.inputPeer;
+    let targetChannel = resolved.inputChannel || null;
+
+    // 1. Метаданные чата, автопереход на чат комментариев и парсинг активного войса
+    if (peer.type === "channel" && targetChannel) {
+      try {
+        const fullRes = await safeApiCall("channels.getFullChannel", { channel: targetChannel });
+        const fullChat = fullRes.full_chat || {};
+        const chats = fullRes.chats || [];
+        const currentChat = chats.find((c) => String(c.id) === String(targetChannel.channel_id));
+        const isBroadcast = Boolean(currentChat && currentChat.broadcast && !currentChat.megagroup);
+
+        stats.participantsCount = typeof fullChat.participants_count === "number" ? fullChat.participants_count : null;
+        stats.isHidden = Boolean(fullChat.participants_hidden);
+
+        if (isBroadcast && fullChat.linked_chat_id) {
+          const linked = chats.find((c) => String(c.id) === String(fullChat.linked_chat_id) && c.access_hash);
+          if (linked) {
+            targetChannel = { _: "inputChannel", channel_id: linked.id, access_hash: linked.access_hash };
+            targetPeer = { _: "inputPeerChannel", channel_id: linked.id, access_hash: linked.access_hash };
+            stats.linkedSwitched = true;
+            if (!silent) lux.ui.toast("Канал: переключился на чат комментариев");
+          }
+        }
+
+        // Парсим слушателей активного войс-чата
+        if (fullChat.call && fullChat.call.id && !activeParse.abort) {
+          try {
+            let callOffset = "";
+            for (let p = 0; p < 10 && !activeParse.abort; p++) {
+              const callRes = await safeApiCall("phone.getGroupParticipants", {
+                call: {
+                  _: "inputGroupCall",
+                  id: fullChat.call.id,
+                  access_hash: fullChat.call.access_hash || 0
+                },
+                ids: [],
+                sources: [],
+                offset: callOffset,
+                limit: 100
+              });
+              for (const u of (callRes.users || [])) {
+                registerParsedUser(usersMap, stats, u, "call", me.id);
+              }
+              if (!callRes.next_offset || callRes.next_offset === callOffset) break;
+              callOffset = callRes.next_offset;
+              await sleep(220);
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+
+      // 2. Админы (доступны всегда, даже при participants_hidden)
+      try {
+        let offset = 0;
+        for (let p = 0; p < 5 && !activeParse.abort; p++) {
+          const admRes = await safeApiCall("channels.getParticipants", {
+            channel: targetChannel,
+            filter: { _: "channelParticipantsAdmins" },
+            offset,
+            limit: 100,
+            hash: 0
+          });
+          const list = admRes.users || [];
+          for (const u of list) registerParsedUser(usersMap, stats, u, "admin", me.id);
+          if (list.length < 100) break;
+          offset += list.length;
+          await sleep(200);
+        }
+      } catch (_) {}
+    } else if (peer.type === "chat") {
+      try {
+        const full = await safeApiCall("messages.getFullChat", { chat_id: resolved.chatId });
+        for (const u of (full.users || [])) registerParsedUser(usersMap, stats, u, "list", me.id);
+      } catch (_) {}
+    }
+
+    // 3. Глубокий проход по истории сообщений (res.users + авторы + упоминания + входы + recent_reactions)
+    if (!silent) {
+      lux.ui.toast(`Парсинг истории (до ${msgLimit} соо)... Стоп: /parse stop`);
+    }
+
+    const reactQueue = [];
+    const pollQueue = [];
+    let offsetId = 0;
+    const maxPages = Math.ceil(msgLimit / 100);
+
+    for (let page = 0; page < maxPages && !activeParse.abort; page++) {
+      const histRes = await safeApiCall("messages.getHistory", {
+        peer: targetPeer,
+        offset_id: offsetId,
+        offset_date: 0,
+        add_offset: 0,
+        limit: 100,
+        max_id: 0,
+        min_id: 0,
+        hash: 0
+      });
+
+      const msgs = histRes.messages || [];
+      const pageUsers = histRes.users || [];
+      const pageUsersById = new Map(pageUsers.map((u) => [String(u.id), u]));
+
+      for (const u of pageUsers) {
+        registerParsedUser(usersMap, stats, u, "hist", me.id);
+      }
+
+      for (const m of msgs) {
+        if (!m || !m.id) continue;
+
+        if (m.from_id && m.from_id._ === "peerUser" && m.from_id.user_id) {
+          const u = pageUsersById.get(String(m.from_id.user_id));
+          if (u) registerParsedUser(usersMap, stats, u, "msg", me.id);
+        }
+
+        if (m.reactions) {
+          const recent = m.reactions.recent_reactions || [];
+          for (const rr of recent) {
+            if (rr && rr.peer_id && rr.peer_id._ === "peerUser" && rr.peer_id.user_id) {
+              const u = pageUsersById.get(String(rr.peer_id.user_id));
+              if (u) registerParsedUser(usersMap, stats, u, "react", me.id);
+            }
+          }
+          if (m.reactions.can_see_list) {
+            const totalReacts = (m.reactions.results || []).reduce((acc, r) => acc + (Number(r.count) || 0), 0);
+            if (totalReacts > recent.length) {
+              reactQueue.push({ id: m.id, total: totalReacts });
+            }
+          }
+        }
+
+        if (m.media && m.media._ === "messageMediaPoll" && m.media.poll && m.media.poll.public_voters) {
+          pollQueue.push(m.id);
+        }
+      }
+
+      stats.scannedMsgs += msgs.length;
+      if (msgs.length < 100) break;
+      offsetId = msgs[msgs.length - 1].id;
+
+      if (!silent && stats.scannedMsgs % 500 === 0) {
+        lux.ui.toast(`История: ${stats.scannedMsgs}/${msgLimit} | Найдено: ${usersMap.size}`);
+      }
+      await sleep(220);
+    }
+
+    // 4. Парсинг луркеров по реакциям (топ-60 самых залайканных сообщений)
+    if (reactQueue.length > 0 && !activeParse.abort) {
+      reactQueue.sort((a, b) => b.total - a.total);
+      const topReacts = reactQueue.slice(0, 60);
+      if (!silent) {
+        lux.ui.toast(`Реакции: проверяю ${topReacts.length} сообщений...`);
+      }
+
+      for (const item of topReacts) {
+        if (activeParse.abort) break;
+        try {
+          let rOffset = "";
+          for (let p = 0; p < 3 && !activeParse.abort; p++) {
+            const params = { peer: targetPeer, id: item.id, limit: 100 };
+            if (rOffset) params.offset = rOffset;
+            const rRes = await safeApiCall("messages.getMessageReactionsList", params);
+            for (const u of (rRes.users || [])) {
+              registerParsedUser(usersMap, stats, u, "react", me.id);
+            }
+            if (!rRes.next_offset || rRes.next_offset === rOffset) break;
+            rOffset = rRes.next_offset;
+            await sleep(230);
+          }
+          stats.reactMsgsChecked++;
+          await sleep(180);
+        } catch (e) {
+          if (String(e && e.message ? e.message : e).includes("BROADCAST_FORBIDDEN")) break;
+        }
+      }
+    }
+
+    // 5. Парсинг голосовавших в неанонимных опросах
+    if (pollQueue.length > 0 && !activeParse.abort) {
+      const topPolls = pollQueue.slice(0, 25);
+      if (!silent) {
+        lux.ui.toast(`Опросы: проверяю ${topPolls.length} шт...`);
+      }
+
+      for (const pollMsgId of topPolls) {
+        if (activeParse.abort) break;
+        try {
+          let pOffset = "";
+          for (let p = 0; p < 5 && !activeParse.abort; p++) {
+            const params = { peer: targetPeer, id: pollMsgId, limit: 100 };
+            if (pOffset) params.offset = pOffset;
+            const pRes = await safeApiCall("messages.getPollVotes", params);
+            for (const u of (pRes.users || [])) {
+              registerParsedUser(usersMap, stats, u, "poll", me.id);
+            }
+            if (!pRes.next_offset || pRes.next_offset === pOffset) break;
+            pOffset = pRes.next_offset;
+            await sleep(230);
+          }
+          stats.pollsChecked++;
+          await sleep(180);
+        } catch (e) {
+          if (String(e && e.message ? e.message : e).includes("BROADCAST_FORBIDDEN")) break;
+        }
+      }
+    }
+
+    const list = [...usersMap.values()].sort((a, b) => {
+      const aAdm = a.sources.has("admin") ? 1 : 0;
+      const bAdm = b.sources.has("admin") ? 1 : 0;
+      if (aAdm !== bAdm) return bAdm - aAdm;
+      const aU = a.username ? 1 : 0;
+      const bU = b.username ? 1 : 0;
+      if (aU !== bU) return bU - aU;
+      return a.name.localeCompare(b.name);
+    });
+
+    parsedRosters.set(String(peer.id), list);
+    return { users: list, stats, aborted: activeParse.abort };
+  } finally {
+    activeParse.running = false;
+    activeParse.abort = false;
+  }
+}
+
+async function handleParseCommand(peer, rawArgs) {
+  const arg = String(rawArgs || "").trim().toLowerCase();
+  if (arg === "stop") {
+    if (activeParse.running) {
+      activeParse.abort = true;
+      lux.ui.toast("Останавливаю парсер, собираю отчёт...");
+    } else {
+      lux.ui.toast("Парсер сейчас не запущен");
+    }
+    return;
+  }
+
+  try {
+    const parsedLimit = parseInt(arg, 10);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.min(20000, Math.max(100, parsedLimit))
+      : 1500;
+
+    const { users, stats, aborted } = await parseHiddenMembers(peer, limit, { silent: false });
+
+    const withUsername = users.filter((u) => u.username);
+    const premiumCount = users.filter((u) => u.premium).length;
+    const bySource = {
+      admin: users.filter((u) => u.sources.has("admin")).length,
+      msg: users.filter((u) => u.sources.has("msg")).length,
+      react: users.filter((u) => u.sources.has("react")).length,
+      poll: users.filter((u) => u.sources.has("poll")).length,
+      call: users.filter((u) => u.sources.has("call")).length
+    };
+
+    const header =
+      `Чат: ${peer.title || peer.id}${stats.linkedSwitched ? " (чат комментов)" : ""}\n` +
+      `Статус: ${aborted ? "остановлен вручную" : "завершён"} | Скрытые участники: ${stats.isHidden ? "да" : "нет"}\n` +
+      `Пройдено сообщений: ${stats.scannedMsgs} | Реакций: ${stats.reactMsgsChecked} | Опросов: ${stats.pollsChecked}\n` +
+      `Найдено живых: ${users.length}${stats.participantsCount ? ` (из ~${stats.participantsCount})` : ""}\n` +
+      `С @username: ${withUsername.length} | Premium: ${premiumCount} | Отсеяно ботов/удалённых: ${stats.bots.size}/${stats.deleted.size}\n` +
+      `Источники → msg: ${bySource.msg}, react: ${bySource.react}, poll: ${bySource.poll}, call: ${bySource.call}, admin: ${bySource.admin}\n` +
+      `Кеш сохранён — теперь можно тегнуть через /allh\n` +
+      `────────────────────────\n`;
+
+    const fullLines = users.map((u) => {
+      const tag = u.username ? `@${u.username}` : "—";
+      const prem = u.premium ? " ★" : "";
+      const src = [...u.sources].join(",");
+      return `${u.id} | ${tag} | ${u.name}${prem} [${src}]`;
+    });
+
+    const preview = fullLines.slice(0, 120).join("\n") + (fullLines.length > 120 ? `\n... ещё ${fullLines.length - 120} (жми кнопки копирования ниже)` : "");
+    const usernamesText = withUsername.map((u) => `@${u.username}`).join("\n") || "Нет юзернеймов";
+    const idsText = users.map((u) => String(u.id)).join("\n") || "Пусто";
+    const csvText = "id,username,name,premium,sources\n" + users.map((u) => {
+      const safeName = String(u.name).replace(/"/g, '""');
+      return `${u.id},${u.username},"${safeName}",${u.premium ? 1 : 0},"${[...u.sources].join("|")}"`;
+    }).join("\n");
+
+    if (typeof lux.ui.showResult === "function") {
+      await lux.ui.showResult({
+        title: `Parser: ${users.length} users`,
+        text: header + preview,
+        copies: [
+          { title: `@usernames (${withUsername.length})`, text: usernamesText },
+          { title: `IDs (${users.length})`, text: idsText },
+          { title: "Full Dump", text: header + fullLines.join("\n") },
+          { title: "CSV", text: csvText }
+        ]
+      });
+    } else {
+      await lux.ui.alert({ title: `Parser: ${users.length} users`, text: header + preview });
+    }
+  } catch (e) {
+    lux.ui.toast(`Ошибка /parse: ${e && e.message ? e.message : e}`);
+  }
+}
+
 async function downloadAndReuploadAvatar(targetInputPeer, photoId) {
   if (!photoId) return null;
   try {
-    const fileRes = await lux.api.call("upload.getFile", {
+    const fileRes = await safeApiCall("upload.getFile", {
       location: {
         _: "inputPeerPhotoFileLocation",
         big: true,
@@ -373,7 +761,7 @@ async function downloadAndReuploadAvatar(targetInputPeer, photoId) {
     if (!fileRes || !fileRes.bytes) return null;
 
     const fileId = Math.floor(Math.random() * 900000000) + 100000000;
-    await lux.api.call("upload.saveFilePart", {
+    await safeApiCall("upload.saveFilePart", {
       file_id: fileId,
       file_part: 0,
       bytes: fileRes.bytes
@@ -401,13 +789,13 @@ async function handleCloneProfile(peer, rawArgs, replyTo) {
     if (!target && peer && peer.type === "user") target = String(peer.id);
 
     const inputUser = await resolveInputUser(target, peer);
-    const res = await lux.api.call("users.getFullUser", { id: inputUser });
+    const res = await safeApiCall("users.getFullUser", { id: inputUser });
     const u = (res.users || [])[0];
     const full = res.full_user || {};
     if (!u) throw new Error("Пользователь не найден");
 
     if (!lux.storage.get("profileBackup")) {
-      const meRes = await lux.api.call("users.getFullUser", { id: { _: "inputUserSelf" } });
+      const meRes = await safeApiCall("users.getFullUser", { id: { _: "inputUserSelf" } });
       const meUser = (meRes.users || [])[0] || {};
       const meFull = meRes.full_user || {};
       lux.storage.set("profileBackup", {
@@ -421,7 +809,7 @@ async function handleCloneProfile(peer, rawArgs, replyTo) {
     const lastName = u.last_name || "";
     const about = (full.about || "").slice(0, 70);
 
-    await lux.api.call("account.updateProfile", {
+    await safeApiCall("account.updateProfile", {
       first_name: firstName,
       last_name: lastName,
       about
@@ -436,7 +824,7 @@ async function handleCloneProfile(peer, rawArgs, replyTo) {
       };
       const uploaded = await downloadAndReuploadAvatar(targetPeer, u.photo.photo_id);
       if (uploaded) {
-        await lux.api.call("photos.uploadProfilePhoto", { file: uploaded });
+        await safeApiCall("photos.uploadProfilePhoto", { file: uploaded });
         photoStatus = "с аватаркой";
       } else {
         photoStatus = "аватар на другом DC (пропущен)";
@@ -456,13 +844,13 @@ async function handleRestoreProfile() {
       lux.ui.toast("Бэкап профиля не найден");
       return;
     }
-    await lux.api.call("account.updateProfile", {
+    await safeApiCall("account.updateProfile", {
       first_name: backup.first_name || "User",
       last_name: backup.last_name || "",
       about: backup.about || ""
     });
     try {
-      const photos = await lux.api.call("photos.getUserPhotos", {
+      const photos = await safeApiCall("photos.getUserPhotos", {
         user_id: { _: "inputUserSelf" },
         offset: 0,
         max_id: 0,
@@ -470,7 +858,7 @@ async function handleRestoreProfile() {
       });
       const latest = (photos.photos || [])[0];
       if (latest) {
-        await lux.api.call("photos.deletePhotos", {
+        await safeApiCall("photos.deletePhotos", {
           id: [{ _: "inputPhoto", id: latest.id, access_hash: latest.access_hash, file_reference: latest.file_reference }]
         });
       }
@@ -509,7 +897,7 @@ async function handleCloneToChannel(peer, rawArgs, replyTo) {
 
     const resolvedChannel = await resolveInputChannelByTarget(channelTarget);
     const inputUser = await resolveInputUser(userTarget, peer);
-    const res = await lux.api.call("users.getFullUser", { id: inputUser });
+    const res = await safeApiCall("users.getFullUser", { id: inputUser });
     const u = (res.users || [])[0];
     const full = res.full_user || {};
     if (!u) throw new Error("Целевой пользователь не найден");
@@ -517,12 +905,12 @@ async function handleCloneToChannel(peer, rawArgs, replyTo) {
     const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Channel";
     const about = (full.about || "").slice(0, 255);
 
-    await lux.api.call("channels.editTitle", {
+    await safeApiCall("channels.editTitle", {
       channel: resolvedChannel.inputChannel,
       title: fullName
     });
 
-    await lux.api.call("messages.editChatAbout", {
+    await safeApiCall("messages.editChatAbout", {
       peer: resolvedChannel.inputPeer,
       about
     });
@@ -536,7 +924,7 @@ async function handleCloneToChannel(peer, rawArgs, replyTo) {
       };
       const uploaded = await downloadAndReuploadAvatar(targetPeer, u.photo.photo_id);
       if (uploaded) {
-        await lux.api.call("channels.editPhoto", {
+        await safeApiCall("channels.editPhoto", {
           channel: resolvedChannel.inputChannel,
           photo: { _: "inputChatUploadedPhoto", file: uploaded }
         });
@@ -695,7 +1083,7 @@ async function handleTempMessage(peer, rawArgs, replyTo) {
 }
 
 async function showWhoisDialog(inputUser) {
-  const res = await lux.api.call("users.getFullUser", { id: inputUser });
+  const res = await safeApiCall("users.getFullUser", { id: inputUser });
   const u = (res.users || [])[0];
   const full = res.full_user || {};
   if (!u) throw new Error("Пользователь не найден");
@@ -761,26 +1149,47 @@ async function getChatUsers(peer, resolved) {
 
   if (peer.type === "channel") {
     let offset = 0;
+    let hiddenFallback = false;
     while (true) {
-      const res = await lux.api.call("channels.getParticipants", {
-        channel: resolved.inputChannel,
-        filter: { _: "channelParticipantsRecent" },
-        offset,
-        limit: 100,
-        hash: 0
-      });
-      const users = res.users || [];
-      for (const u of users) {
-        if (!u.bot && !u.deleted && String(u.id) !== String(me.id)) {
-          map.set(String(u.id), { id: u.id, access_hash: u.access_hash || 0 });
+      try {
+        const res = await safeApiCall("channels.getParticipants", {
+          channel: resolved.inputChannel,
+          filter: { _: "channelParticipantsRecent" },
+          offset,
+          limit: 100,
+          hash: 0
+        });
+        const users = res.users || [];
+        for (const u of users) {
+          if (!u.bot && !u.deleted && String(u.id) !== String(me.id)) {
+            map.set(String(u.id), { id: u.id, access_hash: u.access_hash || 0 });
+          }
         }
+        if (users.length < 100) break;
+        offset += users.length;
+        await sleep(300);
+      } catch (e) {
+        if (offset === 0) {
+          hiddenFallback = true;
+          break;
+        }
+        break;
       }
-      if (users.length < 100) break;
-      offset += users.length;
-      await sleep(300);
+    }
+
+    if (hiddenFallback || map.size <= 3) {
+      const cached = parsedRosters.get(String(peer.id));
+      if (cached && cached.length > map.size) {
+        return cached;
+      }
+      if (hiddenFallback) {
+        lux.ui.toast("Участники скрыты — запускаю быстрый парсер...");
+        const { users } = await parseHiddenMembers(peer, 1000, { silent: true });
+        return users;
+      }
     }
   } else if (peer.type === "chat") {
-    const res = await lux.api.call("messages.getFullChat", { chat_id: resolved.chatId });
+    const res = await safeApiCall("messages.getFullChat", { chat_id: resolved.chatId });
     for (const u of (res.users || [])) {
       if (!u.bot && !u.deleted && String(u.id) !== String(me.id)) {
         map.set(String(u.id), { id: u.id, access_hash: u.access_hash || 0 });
@@ -947,6 +1356,62 @@ lux.on("message", ({ message }) => {
 });
 
 lux.ui.addCommand({
+  name: "parse",
+  description: "Parse hidden members via history, reactions, polls & voice (/parse [msgs|stop])",
+  async handler({ peer, args }) {
+    await handleParseCommand(peer, args);
+  }
+});
+
+lux.ui.addCommand({
+  name: "allh",
+  description: "Tag hidden members from parsed cache or quick scan (/allh [text])",
+  async handler({ peer, args }) {
+    if (!peer) return;
+    try {
+      const baseText = (args && args.trim()) || String(lux.settings.get("tagText") || "Общий сбор");
+      const resolved = await resolveInputPeer(peer);
+      let users = parsedRosters.get(String(peer.id));
+
+      if (!users || users.length === 0) {
+        lux.ui.toast("Кеш пуст — собираю скрытых участников (1000 соо)...");
+        const res = await parseHiddenMembers(peer, 1000, { silent: true });
+        users = res.users;
+      }
+
+      if (!users || users.length === 0) {
+        lux.ui.toast("Участники не найдены");
+        return;
+      }
+
+      const chunkSize = 80;
+      for (let i = 0; i < users.length; i += chunkSize) {
+        const slice = users.slice(i, i + chunkSize);
+        const prefix = `${baseText}\n`;
+        const dots = slice.map(() => "\u2022").join(" ");
+        const message = `${prefix}${dots}`;
+        const entities = slice.map((u, idx) => ({
+          _: "inputMessageEntityMentionName",
+          offset: prefix.length + idx * 2,
+          length: 1,
+          user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 }
+        }));
+
+        await safeApiCall("messages.sendMessage", {
+          peer: resolved.inputPeer,
+          message,
+          entities,
+          random_id: Math.floor(Math.random() * 2147483647) + 1
+        });
+        if (i + chunkSize < users.length) await sleep(600);
+      }
+    } catch (e) {
+      lux.ui.toast(`Ошибка /allh: ${e && e.message ? e.message : e}`);
+    }
+  }
+});
+
+lux.ui.addCommand({
   name: "whois",
   description: "User info by reply, @username or ID (/whois @user)",
   async handler({ peer, args }) {
@@ -1076,7 +1541,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "all",
-  description: "Tag all group members in one message (/all [text])",
+  description: "Tag all group members (auto-fallback for hidden lists)",
   async handler({ peer, args }) {
     if (!peer) return;
     try {
@@ -1089,22 +1554,27 @@ lux.ui.addCommand({
         return;
       }
 
-      const prefix = `${baseText}\n`;
-      const dots = users.map(() => "\u2022").join(" ");
-      const message = `${prefix}${dots}`;
-      const entities = users.map((u, idx) => ({
-        _: "inputMessageEntityMentionName",
-        offset: prefix.length + idx * 2,
-        length: 1,
-        user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash }
-      }));
+      const chunkSize = 80;
+      for (let i = 0; i < users.length; i += chunkSize) {
+        const slice = users.slice(i, i + chunkSize);
+        const prefix = `${baseText}\n`;
+        const dots = slice.map(() => "\u2022").join(" ");
+        const message = `${prefix}${dots}`;
+        const entities = slice.map((u, idx) => ({
+          _: "inputMessageEntityMentionName",
+          offset: prefix.length + idx * 2,
+          length: 1,
+          user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 }
+        }));
 
-      await lux.api.call("messages.sendMessage", {
-        peer: resolved.inputPeer,
-        message,
-        entities,
-        random_id: Math.floor(Math.random() * 2147483647) + 1
-      });
+        await safeApiCall("messages.sendMessage", {
+          peer: resolved.inputPeer,
+          message,
+          entities,
+          random_id: Math.floor(Math.random() * 2147483647) + 1
+        });
+        if (i + chunkSize < users.length) await sleep(600);
+      }
     } catch (e) {
       lux.ui.toast(`Ошибка /all: ${e && e.message ? e.message : e}`);
     }
@@ -1136,10 +1606,10 @@ lux.ui.addCommand({
           _: "inputMessageEntityMentionName",
           offset: prefix.length + idx * 2,
           length: 1,
-          user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash }
+          user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 }
         }));
 
-        const res = await lux.api.call("messages.sendMessage", {
+        const res = await safeApiCall("messages.sendMessage", {
           peer: resolved.inputPeer,
           message,
           entities,
@@ -1337,6 +1807,7 @@ lux.ui.addMessageMenuItem({
 });
 
 lux.on("unload", () => {
+  activeParse.abort = true;
   if (outboxPollTimer) {
     clearInterval(outboxPollTimer);
     outboxPollTimer = null;
