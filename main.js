@@ -158,6 +158,26 @@ function decodeSteg(text) {
   }
 }
 
+function handleStegSend(peer, rawArgs, replyTo) {
+  if (!peer) return;
+  const arg = String(rawArgs || "");
+  const sep = arg.indexOf("|");
+  if (sep === -1) {
+    lux.ui.toast("Формат: /steg обычный текст | скрытый текст");
+    return;
+  }
+  const cover = arg.slice(0, sep).trim();
+  const secret = arg.slice(sep + 1).trim();
+  if (!cover || !secret) {
+    lux.ui.toast("Укажи оба текста через |");
+    return;
+  }
+  const packed = encodeSteg(cover, secret);
+  const opts = { peer: peer.id, text: packed };
+  if (replyTo) opts.replyTo = Number(replyTo);
+  lux.messages.send(opts);
+}
+
 function getMutedSet() {
   const raw = lux.storage.get("mutedUsers");
   return new Set(Array.isArray(raw) ? raw.map(String) : []);
@@ -829,22 +849,7 @@ lux.on("beforeSend", ({ peer, text, replyTo }) => {
   }
 
   if (trimmed === "/steg" || trimmed.startsWith("/steg ")) {
-    const arg = trimmed.slice(5);
-    const sep = arg.indexOf("|");
-    if (sep === -1) {
-      lux.ui.toast("Формат: /steg обычный текст | скрытый текст");
-      return false;
-    }
-    const cover = arg.slice(0, sep).trim();
-    const secret = arg.slice(sep + 1).trim();
-    if (!cover || !secret) {
-      lux.ui.toast("Укажи оба текста через |");
-      return false;
-    }
-    const packed = encodeSteg(cover, secret);
-    const opts = { peer: peer.id, text: packed };
-    if (replyTo) opts.replyTo = Number(replyTo);
-    lux.messages.send(opts);
+    handleStegSend(peer, trimmed.slice(5), replyTo);
     return false;
   }
 
@@ -942,8 +947,56 @@ lux.on("message", ({ message }) => {
 });
 
 lux.ui.addCommand({
+  name: "whois",
+  description: "User info by reply, @username or ID (/whois @user)",
+  async handler({ peer, args }) {
+    await handleWhoisRequest(peer, args, null);
+  }
+});
+
+lux.ui.addCommand({
+  name: "temp",
+  description: "Self-destructing spoiler message (/temp <sec> <text>)",
+  async handler({ peer, args }) {
+    await handleTempMessage(peer, args, null);
+  }
+});
+
+lux.ui.addCommand({
+  name: "clone",
+  description: "Clone user profile to yourself (/clone @user or reply)",
+  async handler({ peer, args }) {
+    await handleCloneProfile(peer, args, null);
+  }
+});
+
+lux.ui.addCommand({
+  name: "clonech",
+  description: "Clone user profile to channel (/clonech @channel @user)",
+  async handler({ peer, args }) {
+    await handleCloneToChannel(peer, args, null);
+  }
+});
+
+lux.ui.addCommand({
+  name: "restore",
+  description: "Restore your original profile after /clone",
+  async handler() {
+    await handleRestoreProfile();
+  }
+});
+
+lux.ui.addCommand({
+  name: "steg",
+  description: "Hide secret text inside cover (/steg cover | secret)",
+  async handler({ peer, args }) {
+    handleStegSend(peer, args, null);
+  }
+});
+
+lux.ui.addCommand({
   name: "key",
-  description: "Set E2E encryption password for current chat (/key off to disable)",
+  description: "Set E2E encryption key for chat (/key <pass> | off)",
   async handler({ peer, args }) {
     if (!peer) return;
     const pass = (args || "").trim();
@@ -964,7 +1017,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "eval",
-  description: "Execute raw JS / MTProto call",
+  description: "Execute raw JS / MTProto call (/eval <code>)",
   async handler({ peer, args }) {
     const code = (args || "").trim();
     if (!code) return;
@@ -989,7 +1042,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "mute",
-  description: "Toggle auto-delete of incoming messages in current DM",
+  description: "Toggle auto-delete of incoming DM messages (/mute [id])",
   async handler({ peer, args }) {
     const targetId = (args || "").trim() || (peer && peer.type === "user" ? String(peer.id) : "");
     if (!targetId || !/^\d+$/.test(targetId)) {
@@ -1023,7 +1076,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "all",
-  description: "Tag all members in one message",
+  description: "Tag all group members in one message (/all [text])",
   async handler({ peer, args }) {
     if (!peer) return;
     try {
@@ -1060,7 +1113,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "allp",
-  description: "Ghost ping all members in chunks of 5 and auto-delete",
+  description: "Ghost ping all members in chunks of 5 (/allp [text])",
   async handler({ peer, args }) {
     if (!peer) return;
     try {
@@ -1113,7 +1166,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "purge",
-  description: "Delete your messages in current chat (optional count: /purge 20)",
+  description: "Delete your messages in current chat (/purge [N])",
   async handler({ peer, args }) {
     if (!peer) return;
     try {
@@ -1159,7 +1212,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "type",
-  description: "Typewriter animation effect",
+  description: "Typewriter animation effect (/type <text>)",
   async handler({ peer, args }) {
     if (!peer) return;
     const fullText = (args || "").trim();

@@ -1,7 +1,7 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Profile/channel cloner, E2E encryption, steganography, ghost-ping catcher, eval, whois, temp spoiler, mute, purge and tagger",
   "author": "iusedevuanbtw",
   "api": 1,
