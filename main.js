@@ -3,7 +3,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function resolveInputPeer(peer) {
   const idStr = String(peer.id);
   if (peer.type === "channel") {
-    const channelIdStr = idStr.replace(/^-100/, "");
+    const channelIdStr = idStr.replace(/^-(?:100)?/, "");
     const chatInfo = lux.chats.get(peer.id);
 
     if (chatInfo && chatInfo.username) {
