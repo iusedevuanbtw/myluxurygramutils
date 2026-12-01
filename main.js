@@ -1,4 +1,5 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pendingTempMessages = new Map();
 
 function getMutedSet() {
   const raw = lux.storage.get("mutedUsers");
@@ -23,8 +24,72 @@ function buildInputPeerFromEntity(entity) {
   return { _: "inputPeerEmpty" };
 }
 
+async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
+  const raw = String(targetIdOrUsername || "").trim();
+  const cleanUsername = raw.replace(/^@/, "");
+
+  if (cleanUsername && !/^\d+$/.test(cleanUsername)) {
+    const res = await lux.api.call("contacts.resolveUsername", { username: cleanUsername });
+    const u = (res.users || [])[0];
+    if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+  }
+
+  const targetId = /^\d+$/.test(raw) ? raw : null;
+  if (!targetId) throw new Error("Ответь на сообщение юзера или укажи @username / ID");
+
+  try {
+    const chatInfo = lux.chats.get(targetId);
+    if (chatInfo && chatInfo.username) {
+      const res = await lux.api.call("contacts.resolveUsername", { username: chatInfo.username });
+      const u = (res.users || []).find((x) => String(x.id) === targetId);
+      if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+    }
+  } catch (_) {}
+
+  if (contextPeer && (contextPeer.type === "channel" || contextPeer.type === "chat")) {
+    try {
+      const resolved = await resolveInputPeer(contextPeer);
+      if (contextPeer.type === "channel") {
+        const part = await lux.api.call("channels.getParticipant", {
+          channel: resolved.inputChannel,
+          participant: { _: "inputPeerUser", user_id: Number(targetId), access_hash: 0 }
+        });
+        const u = (part.users || []).find((x) => String(x.id) === targetId);
+        if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+      } else {
+        const full = await lux.api.call("messages.getFullChat", { chat_id: resolved.chatId });
+        const u = (full.users || []).find((x) => String(x.id) === targetId);
+        if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+      }
+    } catch (_) {}
+  }
+
+  for (const folderId of [0, 1]) {
+    const res = await lux.api.call("messages.getDialogs", {
+      folder_id: folderId,
+      offset_date: 0,
+      offset_id: 0,
+      offset_peer: { _: "inputPeerEmpty" },
+      limit: 100,
+      hash: 0
+    });
+    const u = (res.users || []).find((x) => String(x.id) === targetId);
+    if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+  }
+
+  return { _: "inputUser", user_id: Number(targetId), access_hash: 0 };
+}
+
 async function resolveInputPeer(peer) {
   const idStr = String(peer.id);
+
+  if (peer.type === "user") {
+    const u = await resolveInputUser(idStr);
+    return {
+      inputPeer: { _: "inputPeerUser", user_id: u.user_id, access_hash: u.access_hash }
+    };
+  }
+
   if (peer.type === "channel") {
     const channelIdStr = idStr.replace(/^-(?:100)?/, "");
     const chatInfo = lux.chats.get(peer.id);
@@ -99,63 +164,91 @@ async function resolveInputPeer(peer) {
     };
   }
 
-  throw new Error("Команда работает только в группах");
+  throw new Error("Неподдерживаемый тип чата");
 }
 
-async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
-  const raw = String(targetIdOrUsername || "").trim();
-  const cleanUsername = raw.replace(/^@/, "");
-
-  if (cleanUsername && !/^\d+$/.test(cleanUsername)) {
-    const res = await lux.api.call("contacts.resolveUsername", { username: cleanUsername });
-    const u = (res.users || [])[0];
-    if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
-  }
-
-  const targetId = /^\d+$/.test(raw) ? raw : null;
-  if (!targetId) throw new Error("Ответь на сообщение юзера или укажи @username / ID");
-
-  try {
-    const chatInfo = lux.chats.get(targetId);
-    if (chatInfo && chatInfo.username) {
-      const res = await lux.api.call("contacts.resolveUsername", { username: chatInfo.username });
-      const u = (res.users || []).find((x) => String(x.id) === targetId);
-      if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+function extractSentMsgId(res) {
+  if (!res) return null;
+  if (res.id) return res.id;
+  if (Array.isArray(res.updates)) {
+    for (const u of res.updates) {
+      if (u && u.message && u.message.id) return u.message.id;
+      if (u && u.id) return u.id;
     }
-  } catch (_) {}
+  }
+  return null;
+}
 
-  if (contextPeer && (contextPeer.type === "channel" || contextPeer.type === "chat")) {
+function scheduleDelete(peerId, msgId, seconds) {
+  setTimeout(() => {
     try {
-      const resolved = await resolveInputPeer(contextPeer);
-      if (contextPeer.type === "channel") {
-        const part = await lux.api.call("channels.getParticipant", {
-          channel: resolved.inputChannel,
-          participant: { _: "inputPeerUser", user_id: Number(targetId), access_hash: 0 }
-        });
-        const u = (part.users || []).find((x) => String(x.id) === targetId);
-        if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
-      } else {
-        const full = await lux.api.call("messages.getFullChat", { chat_id: resolved.chatId });
-        const u = (full.users || []).find((x) => String(x.id) === targetId);
-        if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
-      }
+      lux.messages.remove(peerId, [msgId], { revoke: true });
     } catch (_) {}
-  }
+  }, seconds * 1000);
+}
 
-  for (const folderId of [0, 1]) {
-    const res = await lux.api.call("messages.getDialogs", {
-      folder_id: folderId,
-      offset_date: 0,
-      offset_id: 0,
-      offset_peer: { _: "inputPeerEmpty" },
-      limit: 100,
-      hash: 0
-    });
-    const u = (res.users || []).find((x) => String(x.id) === targetId);
-    if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
-  }
+async function handleTempMessage(peer, rawArgs, replyTo) {
+  if (!peer) return;
+  try {
+    const match = String(rawArgs || "").trim().match(/^(\d+)\s+([\s\S]+)$/);
+    if (!match) {
+      lux.ui.toast("Формат: /temp <секунды> <текст>");
+      return;
+    }
 
-  return { _: "inputUser", user_id: Number(targetId), access_hash: 0 };
+    const seconds = Math.max(1, Math.min(86400, parseInt(match[1], 10)));
+    const secretText = match[2].trim();
+    if (!secretText) return;
+
+    const resolved = await resolveInputPeer(peer);
+    const params = {
+      peer: resolved.inputPeer,
+      message: secretText,
+      entities: [
+        {
+          _: "messageEntitySpoiler",
+          offset: 0,
+          length: secretText.length
+        }
+      ],
+      random_id: Math.floor(Math.random() * 2147483647) + 1
+    };
+
+    if (replyTo) {
+      params.reply_to = {
+        _: "inputReplyToMessage",
+        reply_to_msg_id: Number(replyTo)
+      };
+    }
+
+    const res = await lux.api.call("messages.sendMessage", params);
+    let msgId = extractSentMsgId(res);
+    if (!msgId) {
+      await sleep(200);
+      const recent = await lux.messages.history(peer.id, { limit: 3 });
+      const mine = recent.find((m) => m.out && m.text === secretText);
+      if (mine) msgId = mine.id;
+    }
+
+    if (!msgId) {
+      lux.ui.toast("Не удалось отследить ID сообщения");
+      return;
+    }
+
+    if (peer.type === "user") {
+      const peerKey = String(peer.id);
+      const list = pendingTempMessages.get(peerKey) || [];
+      list.push({ msgId: Number(msgId), seconds, started: false });
+      pendingTempMessages.set(peerKey, list);
+      lux.ui.toast(`Спойлер ушёл: удалится через ${seconds}с после прочтения`);
+    } else {
+      scheduleDelete(peer.id, msgId, seconds);
+      lux.ui.toast(`Спойлер ушёл (в группе таймер сразу: ${seconds}с)`);
+    }
+  } catch (e) {
+    console.error(e);
+    lux.ui.toast(`Ошибка /temp: ${e && e.message ? e.message : e}`);
+  }
 }
 
 async function showWhoisDialog(inputUser) {
@@ -257,20 +350,10 @@ async function getChatUsers(peer, resolved) {
         map.set(String(u.id), { id: u.id, access_hash: u.access_hash || 0 });
       }
     }
+  } else {
+    throw new Error("Команда работает только в группах");
   }
   return [...map.values()];
-}
-
-function extractSentMsgId(res) {
-  if (!res) return null;
-  if (res.id) return res.id;
-  if (Array.isArray(res.updates)) {
-    for (const u of res.updates) {
-      if (u && u.message && u.message.id) return u.message.id;
-      if (u && u.id) return u.id;
-    }
-  }
-  return null;
 }
 
 async function purgePeerMessages(peerId, myId, maxCount = Infinity) {
@@ -305,10 +388,40 @@ async function purgePeerMessages(peerId, myId, maxCount = Infinity) {
 
 lux.on("beforeSend", ({ peer, text, replyTo }) => {
   const trimmed = (text || "").trim();
+
   if (trimmed === "/whois" || trimmed.startsWith("/whois ")) {
-    const args = trimmed.slice(6).trim();
-    handleWhoisRequest(peer, args, replyTo);
+    handleWhoisRequest(peer, trimmed.slice(6).trim(), replyTo);
     return false;
+  }
+
+  if (trimmed === "/temp" || trimmed.startsWith("/temp ")) {
+    handleTempMessage(peer, trimmed.slice(5).trim(), replyTo);
+    return false;
+  }
+});
+
+lux.on("chatRead", ({ peer, maxId }) => {
+  if (!peer) return;
+  const peerKey = String(peer.id);
+  const list = pendingTempMessages.get(peerKey);
+  if (!list || list.length === 0) return;
+
+  const readUpTo = Number(maxId);
+  const remaining = [];
+
+  for (const item of list) {
+    if (!item.started && readUpTo >= item.msgId) {
+      item.started = true;
+      scheduleDelete(peerKey, item.msgId, item.seconds);
+    } else if (!item.started) {
+      remaining.push(item);
+    }
+  }
+
+  if (remaining.length > 0) {
+    pendingTempMessages.set(peerKey, remaining);
+  } else {
+    pendingTempMessages.delete(peerKey);
   }
 });
 
