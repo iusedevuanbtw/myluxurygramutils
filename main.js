@@ -2,6 +2,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const msgCache = new Map();
 const MAX_CACHE = 2500;
 
+function getMutedSet() {
+  const raw = lux.storage.get("mutedUsers");
+  return new Set(Array.isArray(raw) ? raw.map(String) : []);
+}
+
+function saveMutedSet(set) {
+  lux.storage.set("mutedUsers", [...set]);
+}
+
 function cacheMessage(m) {
   if (!m || !m.peer || !m.id) return;
   const key = `${m.peer.id}:${m.id}`;
@@ -113,6 +122,106 @@ async function resolveInputPeer(peer) {
   throw new Error("Команда работает только в группах");
 }
 
+async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
+  const raw = String(targetIdOrUsername || "").trim();
+  const cleanUsername = raw.replace(/^@/, "");
+
+  if (cleanUsername && !/^\d+$/.test(cleanUsername)) {
+    const res = await lux.api.call("contacts.resolveUsername", { username: cleanUsername });
+    const u = (res.users || [])[0];
+    if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+  }
+
+  const targetId = /^\d+$/.test(raw) ? raw : null;
+  if (!targetId) throw new Error("Укажи @username, ID или вызови из меню сообщения");
+
+  try {
+    const chatInfo = lux.chats.get(targetId);
+    if (chatInfo && chatInfo.username) {
+      const res = await lux.api.call("contacts.resolveUsername", { username: chatInfo.username });
+      const u = (res.users || []).find((x) => String(x.id) === targetId);
+      if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+    }
+  } catch (_) {}
+
+  if (contextPeer && (contextPeer.type === "channel" || contextPeer.type === "chat")) {
+    try {
+      const resolved = await resolveInputPeer(contextPeer);
+      if (contextPeer.type === "channel") {
+        const part = await lux.api.call("channels.getParticipant", {
+          channel: resolved.inputChannel,
+          participant: { _: "inputPeerUser", user_id: Number(targetId), access_hash: 0 }
+        });
+        const u = (part.users || []).find((x) => String(x.id) === targetId);
+        if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+      } else {
+        const full = await lux.api.call("messages.getFullChat", { chat_id: resolved.chatId });
+        const u = (full.users || []).find((x) => String(x.id) === targetId);
+        if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+      }
+    } catch (_) {}
+  }
+
+  for (const folderId of [0, 1]) {
+    const res = await lux.api.call("messages.getDialogs", {
+      folder_id: folderId,
+      offset_date: 0,
+      offset_id: 0,
+      offset_peer: { _: "inputPeerEmpty" },
+      limit: 100,
+      hash: 0
+    });
+    const u = (res.users || []).find((x) => String(x.id) === targetId);
+    if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
+  }
+
+  return { _: "inputUser", user_id: Number(targetId), access_hash: 0 };
+}
+
+async function showWhoisDialog(inputUser) {
+  const res = await lux.api.call("users.getFullUser", { id: inputUser });
+  const u = (res.users || [])[0];
+  const full = res.full_user || {};
+  if (!u) throw new Error("Пользователь не найден");
+
+  const fullName = [u.first_name, u.last_name].filter(Boolean).join(" ") || "Без имени";
+  const username = u.username ? `@${u.username}` : "нет";
+  const dcId = u.photo && u.photo.dc_id ? `DC${u.photo.dc_id}` : "неизвестно";
+  const flags = [
+    u.premium ? "Premium" : null,
+    u.bot ? "Bot" : null,
+    u.verified ? "Verified" : null,
+    u.scam ? "Scam" : null,
+    u.fake ? "Fake" : null
+  ].filter(Boolean).join(", ") || "обычный";
+
+  const bio = full.about || "—";
+  const commonChats = typeof full.common_chats_count === "number" ? full.common_chats_count : 0;
+
+  const report =
+    `Имя: ${fullName}\n` +
+    `ID: ${u.id}\n` +
+    `Username: ${username}\n` +
+    `Дата-центр: ${dcId}\n` +
+    `Статус: ${flags}\n` +
+    `Общих чатов: ${commonChats}\n` +
+    `Био: ${bio}`;
+
+  if (typeof lux.ui.showResult === "function") {
+    await lux.ui.showResult({
+      title: `Whois: ${fullName}`,
+      text: report,
+      copies: [
+        { title: "User ID", text: String(u.id) },
+        { title: "Username", text: u.username ? `@${u.username}` : String(u.id) },
+        { title: "Full Report", text: report }
+      ]
+    });
+  } else {
+    await lux.ui.alert({ title: `Whois: ${fullName}`, text: report });
+  }
+}
+
 async function getChatUsers(peer, resolved) {
   const me = lux.account.me();
   const map = new Map();
@@ -192,6 +301,15 @@ async function purgePeerMessages(peerId, myId, maxCount = Infinity) {
 
 lux.on("message", ({ message }) => {
   cacheMessage(message);
+  if (!message || message.out || !message.peer) return;
+  if (message.peer.type === "user") {
+    const muted = getMutedSet();
+    if (muted.has(String(message.peer.id))) {
+      try {
+        lux.messages.remove(message.peer.id, [message.id], { revoke: true });
+      } catch (_) {}
+    }
+  }
 });
 
 lux.on("messageEdited", async ({ message }) => {
@@ -249,6 +367,54 @@ lux.on("messageDeleted", async ({ message }) => {
     await lux.messages.send({ peer: me.id, text: logText });
   } catch (e) {
     console.error("antiDelete error:", e);
+  }
+});
+
+lux.ui.addCommand({
+  name: "whois",
+  description: "Full user profile info: /whois @username or /whois in DM",
+  async handler({ peer, args }) {
+    try {
+      const target = (args || "").trim() || (peer && peer.type === "user" ? peer.id : "");
+      const inputUser = await resolveInputUser(target, peer);
+      await showWhoisDialog(inputUser);
+    } catch (e) {
+      lux.ui.toast(`Ошибка /whois: ${e && e.message ? e.message : e}`);
+    }
+  }
+});
+
+lux.ui.addCommand({
+  name: "mute",
+  description: "Toggle auto-delete of incoming messages in current DM",
+  async handler({ peer, args }) {
+    const targetId = (args || "").trim() || (peer && peer.type === "user" ? String(peer.id) : "");
+    if (!targetId || !/^\d+$/.test(targetId)) {
+      lux.ui.toast("Используй /mute в ЛС или /mute <user_id>");
+      return;
+    }
+    const muted = getMutedSet();
+    if (muted.has(targetId)) {
+      muted.delete(targetId);
+      saveMutedSet(muted);
+      lux.ui.toast(`Мут в ЛС снят: ${targetId}`);
+    } else {
+      muted.add(targetId);
+      saveMutedSet(muted);
+      lux.ui.toast(`Включён авто-снос ЛС от: ${targetId}`);
+    }
+  }
+});
+
+lux.ui.addCommand({
+  name: "mutelist",
+  description: "Show muted DM user IDs",
+  async handler() {
+    const list = [...getMutedSet()];
+    await lux.ui.alert({
+      title: "Muted DM Users",
+      text: list.length ? list.join("\n") : "Список пуст"
+    });
   }
 });
 
@@ -430,40 +596,45 @@ lux.ui.addCommand({
 });
 
 lux.ui.addMessageMenuItem({
-  title: "User / Chat Info",
+  title: "Whois User",
   async handler({ peer, message }) {
     try {
       const full = "from" in message ? message : await lux.messages.get(peer.id, message.id);
-      const from = full && full.from ? full.from : null;
-
-      let username = "";
-      if (from) {
-        try {
-          const uChat = lux.chats.get(from.id);
-          if (uChat && uChat.username) username = `@${uChat.username}`;
-        } catch (_) {}
+      const targetId = full && full.from ? full.from.id : (peer.type === "user" ? peer.id : null);
+      if (!targetId) {
+        lux.ui.toast("Не удалось определить автора сообщения");
+        return;
       }
+      const inputUser = await resolveInputUser(targetId, peer);
+      await showWhoisDialog(inputUser);
+    } catch (e) {
+      lux.ui.toast(`Ошибка Whois: ${e && e.message ? e.message : e}`);
+    }
+  }
+});
 
-      const userId = from ? String(from.id) : "—";
-      const userName = from ? `${from.title}${username ? ` (${username})` : ""}` : "Service / Channel";
-      const chatId = String(peer.id);
-      const summary = `User: ${userName} [${userId}]\nChat: ${peer.title} [${chatId}]\nMsg ID: ${message.id}`;
-
-      if (typeof lux.ui.showResult === "function") {
-        await lux.ui.showResult({
-          title: "Message & Peer Info",
-          text: summary,
-          copies: [
-            { title: "User ID", text: userId },
-            { title: "Chat ID", text: chatId },
-            { title: "Full Info", text: summary }
-          ]
-        });
+lux.ui.addMessageMenuItem({
+  title: "Mute / Unmute in DM",
+  async handler({ peer, message }) {
+    try {
+      const full = "from" in message ? message : await lux.messages.get(peer.id, message.id);
+      const targetId = full && full.from ? String(full.from.id) : (peer.type === "user" ? String(peer.id) : null);
+      if (!targetId) {
+        lux.ui.toast("Не удалось определить ID пользователя");
+        return;
+      }
+      const muted = getMutedSet();
+      if (muted.has(targetId)) {
+        muted.delete(targetId);
+        saveMutedSet(muted);
+        lux.ui.toast(`Мут в ЛС снят: ${targetId}`);
       } else {
-        await lux.ui.alert({ title: "Message & Peer Info", text: summary });
+        muted.add(targetId);
+        saveMutedSet(muted);
+        lux.ui.toast(`Включён авто-снос ЛС от: ${targetId}`);
       }
     } catch (e) {
-      lux.ui.toast(`Ошибка Info: ${e && e.message ? e.message : e}`);
+      lux.ui.toast(`Ошибка Mute: ${e && e.message ? e.message : e}`);
     }
   }
 });

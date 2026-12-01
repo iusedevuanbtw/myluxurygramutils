@@ -1,8 +1,8 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.1.0",
-  "description": "Tag all, ghost ping, purge, anti-delete/edit logger, typewriter and peer info",
+  "version": "1.2.0",
+  "description": "Tag all, ghost ping, purge, anti-delete/edit, typewriter, whois and DM mute",
   "author": "iusedevuanbtw",
   "api": 1,
   "runtime": "js",
@@ -13,6 +13,7 @@
     "messages.send",
     "messages.manage",
     "ui",
+    "storage",
     "clipboard",
     "telegram.api"
   ],
