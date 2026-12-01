@@ -1,5 +1,6 @@
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pendingTempMessages = new Map();
+let outboxPollTimer = null;
 
 function getMutedSet() {
   const raw = lux.storage.get("mutedUsers");
@@ -44,6 +45,12 @@ async function resolveInputUser(targetIdOrUsername, contextPeer = null) {
       const u = (res.users || []).find((x) => String(x.id) === targetId);
       if (u) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash || 0 };
     }
+  } catch (_) {}
+
+  try {
+    const contacts = await lux.api.call("contacts.getContacts", { hash: 0 });
+    const u = (contacts.users || []).find((x) => String(x.id) === targetId);
+    if (u && u.access_hash) return { _: "inputUser", user_id: u.id, access_hash: u.access_hash };
   } catch (_) {}
 
   if (contextPeer && (contextPeer.type === "channel" || contextPeer.type === "chat")) {
@@ -187,6 +194,57 @@ function scheduleDelete(peerId, msgId, seconds) {
   }, seconds * 1000);
 }
 
+function markOutboxReadUpTo(peerKey, maxId) {
+  const entry = pendingTempMessages.get(peerKey);
+  if (!entry || !entry.items.length) return;
+
+  const readUpTo = Number(maxId);
+  const remaining = [];
+
+  for (const item of entry.items) {
+    if (!item.started && readUpTo >= item.msgId) {
+      item.started = true;
+      scheduleDelete(peerKey, item.msgId, item.seconds);
+    } else if (!item.started) {
+      remaining.push(item);
+    }
+  }
+
+  if (remaining.length > 0) {
+    entry.items = remaining;
+  } else {
+    pendingTempMessages.delete(peerKey);
+  }
+
+  if (pendingTempMessages.size === 0 && outboxPollTimer) {
+    clearInterval(outboxPollTimer);
+    outboxPollTimer = null;
+  }
+}
+
+function ensureOutboxPoller() {
+  if (outboxPollTimer) return;
+  outboxPollTimer = setInterval(async () => {
+    if (pendingTempMessages.size === 0) {
+      clearInterval(outboxPollTimer);
+      outboxPollTimer = null;
+      return;
+    }
+
+    for (const [peerKey, entry] of pendingTempMessages.entries()) {
+      try {
+        const res = await lux.api.call("messages.getPeerDialogs", {
+          peers: [{ _: "inputDialogPeer", peer: entry.inputPeer }]
+        });
+        const dlg = (res.dialogs || [])[0];
+        if (dlg && dlg.read_outbox_max_id) {
+          markOutboxReadUpTo(peerKey, dlg.read_outbox_max_id);
+        }
+      } catch (_) {}
+    }
+  }, 2500);
+}
+
 async function handleTempMessage(peer, rawArgs, replyTo) {
   if (!peer) return;
   try {
@@ -237,10 +295,11 @@ async function handleTempMessage(peer, rawArgs, replyTo) {
 
     if (peer.type === "user") {
       const peerKey = String(peer.id);
-      const list = pendingTempMessages.get(peerKey) || [];
-      list.push({ msgId: Number(msgId), seconds, started: false });
-      pendingTempMessages.set(peerKey, list);
-      lux.ui.toast(`Спойлер ушёл: удалится через ${seconds}с после прочтения`);
+      const entry = pendingTempMessages.get(peerKey) || { inputPeer: resolved.inputPeer, items: [] };
+      entry.items.push({ msgId: Number(msgId), seconds, started: false });
+      pendingTempMessages.set(peerKey, entry);
+      ensureOutboxPoller();
+      lux.ui.toast(`Спойлер ушёл: сгорит через ${seconds}с после прочтения`);
     } else {
       scheduleDelete(peer.id, msgId, seconds);
       lux.ui.toast(`Спойлер ушёл (в группе таймер сразу: ${seconds}с)`);
@@ -400,28 +459,11 @@ lux.on("beforeSend", ({ peer, text, replyTo }) => {
   }
 });
 
-lux.on("chatRead", ({ peer, maxId }) => {
-  if (!peer) return;
-  const peerKey = String(peer.id);
-  const list = pendingTempMessages.get(peerKey);
-  if (!list || list.length === 0) return;
-
-  const readUpTo = Number(maxId);
-  const remaining = [];
-
-  for (const item of list) {
-    if (!item.started && readUpTo >= item.msgId) {
-      item.started = true;
-      scheduleDelete(peerKey, item.msgId, item.seconds);
-    } else if (!item.started) {
-      remaining.push(item);
-    }
-  }
-
-  if (remaining.length > 0) {
-    pendingTempMessages.set(peerKey, remaining);
-  } else {
-    pendingTempMessages.delete(peerKey);
+lux.on("update", ({ update }) => {
+  if (!update || update._ !== "updateReadHistoryOutbox") return;
+  const p = update.peer;
+  if (p && p._ === "peerUser" && p.user_id) {
+    markOutboxReadUpTo(String(p.user_id), update.max_id);
   }
 });
 
@@ -689,5 +731,12 @@ lux.ui.addMessageMenuItem({
     } catch (e) {
       lux.ui.toast(`Ошибка Mute: ${e && e.message ? e.message : e}`);
     }
+  }
+});
+
+lux.on("unload", () => {
+  if (outboxPollTimer) {
+    clearInterval(outboxPollTimer);
+    outboxPollTimer = null;
   }
 });
