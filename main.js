@@ -3,39 +3,59 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function resolveInputPeer(peer) {
   const idStr = String(peer.id);
   if (peer.type === "channel") {
-    const channelId = Number(idStr.replace(/^-100/, ""));
-    let offsetDate = 0;
-    let offsetId = 0;
-    let offsetPeer = { _: "inputPeerEmpty" };
+    const channelIdStr = idStr.replace(/^-100/, "");
+    const chatInfo = lux.chats.get(peer.id);
 
-    for (let page = 0; page < 10; page++) {
-      const res = await lux.api.call("messages.getDialogs", {
-        offset_date: offsetDate,
-        offset_id: offsetId,
-        offset_peer: offsetPeer,
-        limit: 100,
-        hash: 0
-      });
-
-      const ch = (res.chats || []).find((c) => Number(c.id) === channelId && c.access_hash);
-      if (ch) {
-        return {
-          inputChannel: { _: "inputChannel", channel_id: channelId, access_hash: ch.access_hash },
-          inputPeer: { _: "inputPeerChannel", channel_id: channelId, access_hash: ch.access_hash }
-        };
-      }
-
-      const dialogs = res.dialogs || [];
-      const msgs = res.messages || [];
-      if (dialogs.length === 0 || msgs.length === 0) break;
-
-      const lastMsg = msgs[msgs.length - 1];
-      offsetDate = lastMsg.date || 0;
-      offsetId = lastMsg.id || 0;
-      await sleep(250);
+    if (chatInfo && chatInfo.username) {
+      try {
+        const resolved = await lux.api.call("contacts.resolveUsername", {
+          username: chatInfo.username
+        });
+        const ch = (resolved.chats || []).find((c) => String(c.id) === channelIdStr && c.access_hash);
+        if (ch) {
+          return {
+            inputChannel: { _: "inputChannel", channel_id: ch.id, access_hash: ch.access_hash },
+            inputPeer: { _: "inputPeerChannel", channel_id: ch.id, access_hash: ch.access_hash }
+          };
+        }
+      } catch (_) {}
     }
 
-    throw new Error("Не удалось найти access_hash канала в диалогах");
+    for (const folderId of [0, 1]) {
+      let offsetDate = 0;
+      let offsetId = 0;
+      let offsetPeer = { _: "inputPeerEmpty" };
+
+      for (let page = 0; page < 10; page++) {
+        const res = await lux.api.call("messages.getDialogs", {
+          folder_id: folderId,
+          offset_date: offsetDate,
+          offset_id: offsetId,
+          offset_peer: offsetPeer,
+          limit: 100,
+          hash: 0
+        });
+
+        const ch = (res.chats || []).find((c) => String(c.id) === channelIdStr && c.access_hash);
+        if (ch) {
+          return {
+            inputChannel: { _: "inputChannel", channel_id: ch.id, access_hash: ch.access_hash },
+            inputPeer: { _: "inputPeerChannel", channel_id: ch.id, access_hash: ch.access_hash }
+          };
+        }
+
+        const dialogs = res.dialogs || [];
+        const msgs = res.messages || [];
+        if (dialogs.length === 0 || msgs.length === 0) break;
+
+        const lastMsg = msgs[msgs.length - 1];
+        offsetDate = lastMsg.date || 0;
+        offsetId = lastMsg.id || 0;
+        await sleep(250);
+      }
+    }
+
+    throw new Error(`Не найден access_hash для channel_id=${channelIdStr}`);
   }
 
   if (peer.type === "chat") {
