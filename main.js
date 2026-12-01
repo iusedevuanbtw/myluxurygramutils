@@ -160,33 +160,30 @@ lux.ui.addCommand({
     if (!peer) return;
     try {
       const baseText = (args && args.trim()) || String(lux.settings.get("tagText") || "Общий сбор");
-      const chunkSize = Number(lux.settings.get("chunkSize") || 5);
-
       const resolved = await resolveInputPeer(peer);
       const users = await getChatUsers(peer, resolved);
+
       if (users.length === 0) {
         lux.ui.toast("Участники не найдены");
         return;
       }
 
-      for (let i = 0; i < users.length; i += chunkSize) {
-        const slice = users.slice(i, i + chunkSize);
-        const message = `${baseText}${"\u2060".repeat(slice.length)}`;
-        const entities = slice.map((u, idx) => ({
-          _: "inputMessageEntityMentionName",
-          offset: baseText.length + idx,
-          length: 1,
-          user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash }
-        }));
+      const prefix = `${baseText}\n`;
+      const dots = users.map(() => "\u2022").join(" ");
+      const message = `${prefix}${dots}`;
+      const entities = users.map((u, idx) => ({
+        _: "inputMessageEntityMentionName",
+        offset: prefix.length + idx * 2,
+        length: 1,
+        user_id: { _: "inputUser", user_id: u.id, access_hash: u.access_hash }
+      }));
 
-        await lux.api.call("messages.sendMessage", {
-          peer: resolved.inputPeer,
-          message,
-          entities,
-          random_id: Math.floor(Math.random() * 2147483647) + 1
-        });
-        await sleep(400);
-      }
+      await lux.api.call("messages.sendMessage", {
+        peer: resolved.inputPeer,
+        message,
+        entities,
+        random_id: Math.floor(Math.random() * 2147483647) + 1
+      });
     } catch (e) {
       console.error(e);
       lux.ui.toast(`Ошибка /all: ${e && e.message ? e.message : e}`);
