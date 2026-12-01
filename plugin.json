@@ -1,8 +1,8 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.3.2",
-  "description": "Tag all, ghost ping, purge, typewriter, reply whois, DM mute and spoiler self-destruct messages",
+  "version": "1.4.0",
+  "description": "Profile/channel cloner, E2E encryption, steganography, ghost-ping catcher, eval, whois, temp spoiler, mute, purge and tagger",
   "author": "iusedevuanbtw",
   "api": 1,
   "runtime": "js",
