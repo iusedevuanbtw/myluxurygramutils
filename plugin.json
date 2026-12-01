@@ -1,8 +1,8 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.0.1",
-  "description": "Tag all members and purge own messages in one or all chats",
+  "version": "1.1.0",
+  "description": "Tag all, ghost ping, purge, anti-delete/edit logger, typewriter and peer info",
   "author": "iusedevuanbtw",
   "api": 1,
   "runtime": "js",
@@ -10,8 +10,10 @@
   "files": ["main.js"],
   "permissions": [
     "messages.read",
+    "messages.send",
     "messages.manage",
     "ui",
+    "clipboard",
     "telegram.api"
   ],
   "minClient": "1.0.22",
@@ -23,12 +25,16 @@
       "default": "Общий сбор"
     },
     {
-      "key": "chunkSize",
-      "type": "int",
-      "title": "Mentions per message",
-      "min": 1,
-      "max": 15,
-      "default": 5
+      "key": "antiDelete",
+      "type": "bool",
+      "title": "Log deleted messages to Saved Messages",
+      "default": true
+    },
+    {
+      "key": "antiEdit",
+      "type": "bool",
+      "title": "Log edited messages to Saved Messages",
+      "default": true
     }
   ]
 }
