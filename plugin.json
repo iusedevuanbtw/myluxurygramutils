@@ -1,8 +1,8 @@
 {
   "id": "com.iusedevuanbtw.chatutils",
   "name": "Chat Utils",
-  "version": "1.5.0",
-  "description": "Hidden members multi-vector parser, profile/channel cloner, E2E encryption, steg, ghost-ping catcher, eval, whois, temp spoiler, mute, purge and tagger",
+  "version": "1.6.0",
+  "description": "Hidden members multi-vector parser, profile/channel cloner, E2E encryption, steg, ghost-ping catcher, eval, whois, temp spoiler, mute, anti-mute, spammer, purge and tagger",
   "author": "iusedevuanbtw",
   "api": 1,
   "runtime": "js",

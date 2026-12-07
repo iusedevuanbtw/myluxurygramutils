@@ -1,8 +1,11 @@
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+\const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pendingTempMessages = new Map();
 const recentGroupMsgs = new Map();
 const parsedRosters = new Map();
 const activeParse = { running: false, abort: false };
+const activeSpam = { running: false, abort: false };
+const sentMessageCache = new Map();
+const earlyDeletedIds = new Map();
 const MAX_GROUP_CACHE = 1500;
 let outboxPollTimer = null;
 
@@ -207,6 +210,296 @@ function getMutedSet() {
 
 function saveMutedSet(set) {
   lux.storage.set("mutedUsers", [...set]);
+}
+
+function getAntiMuteMap() {
+  const raw = lux.storage.get("antiMutePeers");
+  if (!raw) return {};
+  if (Array.isArray(raw)) {
+    const migrated = {};
+    for (const id of raw) migrated[String(id)] = "smart";
+    lux.storage.set("antiMutePeers", migrated);
+    return migrated;
+  }
+  return typeof raw === "object" ? raw : {};
+}
+
+function setAntiMuteMode(peerId, mode) {
+  const map = getAntiMuteMap();
+  if (mode) map[String(peerId)] = mode;
+  else delete map[String(peerId)];
+  lux.storage.set("antiMutePeers", map);
+}
+
+function mutateInvisible(text) {
+  const zw = ["\u200B", "\u200C", "\u200D"];
+  const chars = Array.from(String(text));
+  if (chars.length === 0) return "\u200C";
+  const out = chars
+    .map((ch, idx) => {
+      if (idx > 0 && idx % 2 === 1) {
+        return ch + zw[Math.floor(Math.random() * zw.length)];
+      }
+      return ch;
+    })
+    .join("");
+  const tailPad = zw[Math.floor(Math.random() * zw.length)] + zw[Math.floor(Math.random() * zw.length)];
+  return out + tailPad;
+}
+
+function makeMsgTrackKey(peerId, msgId) {
+  const pStr = String(peerId);
+  if (pStr.startsWith("-100")) {
+    return `ch:${pStr.slice(4)}:${msgId}`;
+  }
+  return `dm:${msgId}`;
+}
+
+async function sendViaDecoyEdit(peerId, text, replyTo = null) {
+  const decoyOpts = { peer: Number(peerId), text: "\u200C" };
+  if (replyTo) decoyOpts.replyTo = Number(replyTo);
+  const res = await lux.messages.send(decoyOpts);
+  let msgId = extractSentMsgId(res);
+
+  if (!msgId) {
+    await sleep(220);
+    const recent = await lux.messages.history(Number(peerId), { limit: 4 });
+    const mine = recent.find((m) => m.out && (m.text === "\u200C" || !m.text));
+    if (mine) msgId = Number(mine.id);
+  }
+
+  if (!msgId) return null;
+
+  await sleep(320);
+  await lux.messages.edit(Number(peerId), msgId, { text });
+  return msgId;
+}
+
+function triggerAntiMuteRecovery(trackKey, entry) {
+  if (!entry || entry.recovering) return;
+  if (entry.retries >= 3 || Date.now() - entry.ts > 45000) {
+    sentMessageCache.delete(trackKey);
+    return;
+  }
+
+  entry.recovering = true;
+  const nextAttempt = entry.retries + 1;
+  const backoffMs = nextAttempt === 1 ? 350 : nextAttempt === 2 ? 1100 : 2200;
+
+  setTimeout(async () => {
+    try {
+      const payload = mutateInvisible(entry.text);
+      let newId = null;
+
+      if (nextAttempt === 1) {
+        try {
+          newId = await sendViaDecoyEdit(entry.peerId, payload, entry.replyTo);
+        } catch (_) {
+          const opts = { peer: Number(entry.peerId), text: payload };
+          if (entry.replyTo) opts.replyTo = Number(entry.replyTo);
+          const res = await lux.messages.send(opts);
+          newId = extractSentMsgId(res);
+        }
+      } else {
+        const opts = { peer: Number(entry.peerId), text: payload };
+        if (entry.replyTo) opts.replyTo = Number(entry.replyTo);
+        const res = await lux.messages.send(opts);
+        newId = extractSentMsgId(res);
+      }
+
+      sentMessageCache.delete(trackKey);
+      if (newId) {
+        const newKey = makeMsgTrackKey(entry.peerId, newId);
+        sentMessageCache.set(newKey, {
+          peerId: entry.peerId,
+          text: entry.text,
+          replyTo: entry.replyTo,
+          retries: nextAttempt,
+          ts: Date.now(),
+          recovering: false
+        });
+      }
+    } catch (_) {
+      sentMessageCache.delete(trackKey);
+    }
+  }, backoffMs);
+}
+
+function trackOutgoingForAntiMute(peerId, msgId, text, replyTo = null) {
+  if (!peerId || !msgId || !text) return;
+  const key = makeMsgTrackKey(peerId, msgId);
+
+  if (sentMessageCache.has(key)) return;
+
+  if (sentMessageCache.size > 300) {
+    const oldestKey = sentMessageCache.keys().next().value;
+    sentMessageCache.delete(oldestKey);
+  }
+
+  const entry = {
+    peerId: String(peerId),
+    text: String(text),
+    replyTo: replyTo ? Number(replyTo) : null,
+    retries: 0,
+    ts: Date.now(),
+    recovering: false
+  };
+  sentMessageCache.set(key, entry);
+
+  const earlyTs = earlyDeletedIds.get(key);
+  if (earlyTs && Date.now() - earlyTs < 5000) {
+    earlyDeletedIds.delete(key);
+    triggerAntiMuteRecovery(key, entry);
+  }
+}
+
+async function handleAntiMuteCommand(peer, rawArgs) {
+  const parts = String(rawArgs || "").trim().split(/\s+/).filter(Boolean);
+  const map = getAntiMuteMap();
+
+  if (parts[0] && parts[0].toLowerCase() === "list") {
+    const entries = Object.entries(map);
+    await lux.ui.alert({
+      title: "Anti-Mute Active Chats",
+      text: entries.length
+        ? entries.map(([id, mode]) => `${id} [${mode}]`).join("\n")
+        : "Список пуст"
+    });
+    return;
+  }
+
+  let targetId = peer ? String(peer.id) : "";
+  let explicitMode = null;
+
+  for (const p of parts) {
+    const low = p.toLowerCase();
+    if (low === "off" || low === "edit" || low === "smart" || low === "on") {
+      explicitMode = low === "on" ? "smart" : low;
+    } else if (/^-?\d+$/.test(p)) {
+      targetId = p;
+    }
+  }
+
+  if (!targetId) {
+    lux.ui.toast("Формат: /antimute [smart|edit|off|list] [chat_id]");
+    return;
+  }
+
+  const currentMode = map[targetId];
+
+  if (explicitMode === "off") {
+    setAntiMuteMode(targetId, null);
+    lux.ui.toast(`Антимут выключен для: ${targetId}`);
+    return;
+  }
+
+  if (explicitMode) {
+    setAntiMuteMode(targetId, explicitMode);
+    lux.ui.toast(`Антимут [${explicitMode}] включён для: ${targetId}`);
+    return;
+  }
+
+  if (currentMode) {
+    setAntiMuteMode(targetId, null);
+    lux.ui.toast(`Антимут выключен для: ${targetId}`);
+  } else {
+    setAntiMuteMode(targetId, "smart");
+    lux.ui.toast(`Антимут [smart] включён: ${targetId}`);
+  }
+}
+
+async function handleSpamCommand(peer, rawArgs, replyTo = null) {
+  if (!peer) return;
+  const raw = String(rawArgs || "").trim();
+
+  if (raw.toLowerCase() === "stop") {
+    if (activeSpam.running) {
+      activeSpam.abort = true;
+      lux.ui.toast("Останавливаю спам...");
+    } else {
+      lux.ui.toast("Спам сейчас не запущен");
+    }
+    return;
+  }
+
+  if (activeSpam.running) {
+    lux.ui.toast("Спам уже идёт. Остановка: /spam stop");
+    return;
+  }
+
+  let count = 0;
+  let delayMs = 350;
+  let text = "";
+
+  const fullMatch = raw.match(/^(\d+)\s+(\d+)\s+([\s\S]+)$/);
+  const shortMatch = raw.match(/^(\d+)\s+([\s\S]+)$/);
+
+  if (fullMatch) {
+    count = Math.min(250, Math.max(1, parseInt(fullMatch[1], 10)));
+    delayMs = Math.max(80, parseInt(fullMatch[2], 10));
+    text = fullMatch[3].trim();
+  } else if (shortMatch) {
+    count = Math.min(250, Math.max(1, parseInt(shortMatch[1], 10)));
+    text = shortMatch[2].trim();
+  } else {
+    lux.ui.toast("Формат: /spam <кол-во> [задержка_мс] <текст> или /spam stop");
+    return;
+  }
+
+  if (!text) return;
+
+  activeSpam.running = true;
+  activeSpam.abort = false;
+  lux.ui.toast(`Спам: ${count} соо (пауза ${delayMs} мс). Стоп: /spam stop`);
+
+  let sentCount = 0;
+  try {
+    const resolved = await resolveInputPeer(peer);
+    const antiMuteMode = getAntiMuteMap()[String(peer.id)];
+
+    for (let i = 0; i < count; i++) {
+      if (activeSpam.abort) break;
+
+      const payload = antiMuteMode ? mutateInvisible(text) : text;
+      const params = {
+        peer: resolved.inputPeer,
+        message: payload,
+        random_id: Math.floor(Math.random() * 2147483647) + 1
+      };
+      if (replyTo) {
+        params.reply_to = { _: "inputReplyToMessage", reply_to_msg_id: Number(replyTo) };
+      }
+
+      try {
+        await lux.api.call("messages.sendMessage", params);
+        sentCount++;
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e);
+        const flood = msg.match(/FLOOD_WAIT_(\d+)/i);
+        if (flood) {
+          const waitSec = parseInt(flood[1], 10);
+          if (waitSec <= 30 && !activeSpam.abort) {
+            lux.ui.toast(`FloodWait ${waitSec}с, пауза...`);
+            await sleep((waitSec + 1) * 1000);
+            i--;
+            continue;
+          }
+        }
+        throw e;
+      }
+
+      if (i + 1 < count && !activeSpam.abort) {
+        await sleep(delayMs);
+      }
+    }
+
+    lux.ui.toast(activeSpam.abort ? `Спам остановлен (${sentCount}/${count})` : `Спам завершён: ${sentCount} соо`);
+  } catch (e) {
+    lux.ui.toast(`Ошибка /spam (${sentCount}/${count}): ${e && e.message ? e.message : e}`);
+  } finally {
+    activeSpam.running = false;
+    activeSpam.abort = false;
+  }
 }
 
 function buildInputPeerFromEntity(entity) {
@@ -449,7 +742,6 @@ async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
     let targetPeer = resolved.inputPeer;
     let targetChannel = resolved.inputChannel || null;
 
-    // 1. Метаданные чата, автопереход на чат комментариев и парсинг активного войса
     if (peer.type === "channel" && targetChannel) {
       try {
         const fullRes = await safeApiCall("channels.getFullChannel", { channel: targetChannel });
@@ -471,7 +763,6 @@ async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
           }
         }
 
-        // Парсим слушателей активного войс-чата
         if (fullChat.call && fullChat.call.id && !activeParse.abort) {
           try {
             let callOffset = "";
@@ -498,7 +789,6 @@ async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
         }
       } catch (_) {}
 
-      // 2. Админы (доступны всегда, даже при participants_hidden)
       try {
         let offset = 0;
         for (let p = 0; p < 5 && !activeParse.abort; p++) {
@@ -523,7 +813,6 @@ async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
       } catch (_) {}
     }
 
-    // 3. Глубокий проход по истории сообщений (res.users + авторы + упоминания + входы + recent_reactions)
     if (!silent) {
       lux.ui.toast(`Парсинг истории (до ${msgLimit} соо)... Стоп: /parse stop`);
     }
@@ -592,7 +881,6 @@ async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
       await sleep(220);
     }
 
-    // 4. Парсинг луркеров по реакциям (топ-60 самых залайканных сообщений)
     if (reactQueue.length > 0 && !activeParse.abort) {
       reactQueue.sort((a, b) => b.total - a.total);
       const topReacts = reactQueue.slice(0, 60);
@@ -623,7 +911,6 @@ async function parseHiddenMembers(peer, msgLimit = 1500, opts = {}) {
       }
     }
 
-    // 5. Парсинг голосовавших в неанонимных опросах
     if (pollQueue.length > 0 && !activeParse.abort) {
       const topPolls = pollQueue.slice(0, 25);
       if (!silent) {
@@ -1262,14 +1549,36 @@ lux.on("beforeSend", ({ peer, text, replyTo }) => {
     return false;
   }
 
+  if (trimmed === "/antimute" || trimmed.startsWith("/antimute ")) {
+    handleAntiMuteCommand(peer, trimmed.slice(9).trim());
+    return false;
+  }
+
+  if (trimmed === "/spam" || trimmed.startsWith("/spam ")) {
+    handleSpamCommand(peer, trimmed.slice(5).trim(), replyTo);
+    return false;
+  }
+
   if (peer && !trimmed.startsWith("/") && !trimmed.startsWith("🔐:")) {
     const keys = getE2EKeys();
     const pass = keys[String(peer.id)];
+    const antiMuteMode = getAntiMuteMap()[String(peer.id)];
+
     if (pass) {
       const cipher = e2eEncrypt(text, pass);
       const opts = { peer: peer.id, text: cipher };
       if (replyTo) opts.replyTo = Number(replyTo);
       lux.messages.send(opts);
+      return false;
+    }
+
+    if (antiMuteMode === "edit") {
+      const payload = mutateInvisible(text);
+      sendViaDecoyEdit(peer.id, payload, replyTo)
+        .then((msgId) => {
+          if (msgId) trackOutgoingForAntiMute(peer.id, msgId, text, replyTo);
+        })
+        .catch(() => {});
       return false;
     }
   }
@@ -1288,6 +1597,8 @@ lux.on("update", ({ update }) => {
 
   if (update._ === "updateDeleteChannelMessages" || update._ === "updateDeleteMessages") {
     const ids = update.messages || [];
+    const antiMuteMap = getAntiMuteMap();
+
     for (const id of ids) {
       const key = update.channel_id ? `-100${update.channel_id}:${id}` : `any:${id}`;
       const hit = recentGroupMsgs.get(key);
@@ -1295,12 +1606,33 @@ lux.on("update", ({ update }) => {
         recentGroupMsgs.delete(key);
         lux.ui.toast(`Ghost-Ping от ${hit.sender} в «${hit.chat}»: ${hit.text}`);
       }
+
+      const trackKey = update.channel_id ? `ch:${update.channel_id}:${id}` : `dm:${id}`;
+      const tracked = sentMessageCache.get(trackKey);
+      if (tracked && antiMuteMap[tracked.peerId]) {
+        triggerAntiMuteRecovery(trackKey, tracked);
+      } else {
+        if (earlyDeletedIds.size > 200) {
+          const oldest = earlyDeletedIds.keys().next().value;
+          earlyDeletedIds.delete(oldest);
+        }
+        earlyDeletedIds.set(trackKey, Date.now());
+      }
     }
   }
 });
 
 lux.on("message", ({ message }) => {
   if (!message || !message.peer) return;
+
+  if (message.out && message.text && !message.text.startsWith("/") && message.text !== "\u200C") {
+    if (!activeSpam.running) {
+      const antiMuteMode = getAntiMuteMap()[String(message.peer.id)];
+      if (antiMuteMode) {
+        trackOutgoingForAntiMute(message.peer.id, message.id, message.text, message.replyTo || null);
+      }
+    }
+  }
 
   if (!message.out && message.peer.type === "user") {
     const muted = getMutedSet();
@@ -1536,6 +1868,22 @@ lux.ui.addCommand({
       title: "Muted DM Users",
       text: list.length ? list.join("\n") : "Список пуст"
     });
+  }
+});
+
+lux.ui.addCommand({
+  name: "antimute",
+  description: "Bypass client plugin mutes (/antimute [smart|edit|off|list] [id])",
+  async handler({ peer, args }) {
+    await handleAntiMuteCommand(peer, args);
+  }
+});
+
+lux.ui.addCommand({
+  name: "spam",
+  description: "Send N messages with delay (/spam <count> [delay_ms] <text> | stop)",
+  async handler({ peer, args }) {
+    await handleSpamCommand(peer, args, null);
   }
 });
 
@@ -1806,8 +2154,17 @@ lux.ui.addMessageMenuItem({
   }
 });
 
+lux.ui.addMessageMenuItem({
+  title: "Toggle Anti-Mute",
+  async handler({ peer }) {
+    if (!peer) return;
+    await handleAntiMuteCommand(peer, "");
+  }
+});
+
 lux.on("unload", () => {
   activeParse.abort = true;
+  activeSpam.abort = true;
   if (outboxPollTimer) {
     clearInterval(outboxPollTimer);
     outboxPollTimer = null;
