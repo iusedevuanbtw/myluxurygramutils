@@ -217,7 +217,7 @@ function getAntiMuteMap() {
   if (!raw) return {};
   if (Array.isArray(raw)) {
     const migrated = {};
-    for (const id of raw) migrated[String(id)] = "resend";
+    for (const id of raw) migrated[String(id)] = "smart";
     lux.storage.set("antiMutePeers", migrated);
     return migrated;
   }
@@ -255,13 +255,19 @@ function makeMsgTrackKey(peerId, msgId) {
   return `dm:${msgId}`;
 }
 
-async function sendRawTrackedMessage(peer, text, replyTo = null) {
+async function sendWithEntitySwitch(peer, text, replyTo = null, forceEntity = true) {
   const resolved = await resolveInputPeer(peer);
+  const msgText = forceEntity ? `${text}\u200B` : text;
   const params = {
     peer: resolved.inputPeer,
-    message: text,
+    message: msgText,
     random_id: Math.floor(Math.random() * 2147483647) + 1
   };
+  if (forceEntity) {
+    params.entities = [
+      { _: "messageEntityBold", offset: text.length, length: 1 }
+    ];
+  }
   if (replyTo) {
     params.reply_to = { _: "inputReplyToMessage", reply_to_msg_id: Number(replyTo) };
   }
@@ -272,89 +278,117 @@ async function sendRawTrackedMessage(peer, text, replyTo = null) {
   if (!msgId) {
     await sleep(150);
     const recent = await lux.messages.history(peer.id, { limit: 5 });
-    const mine = recent.find((m) => m.out && m.text === text);
+    const mine = recent.find((m) => m.out && m.text && m.text.startsWith(text));
     if (mine) msgId = Number(mine.id);
   }
 
-  if (msgId) {
-    await trackOutgoingForAntiMute(peer, msgId, text, replyTo);
-  }
-  return msgId;
+  return { msgId, inputPeer: resolved.inputPeer };
 }
 
-async function sendViaSurvivingEdit(peer, text, replyTo = null) {
+async function sendScheduledBypass(peer, text, replyTo = null) {
+  const resolved = await resolveInputPeer(peer);
+  const scheduleDate = Math.floor(Date.now() / 1000) + 10;
+  const params = {
+    peer: resolved.inputPeer,
+    message: mutateInvisible(text),
+    schedule_date: scheduleDate,
+    random_id: Math.floor(Math.random() * 2147483647) + 1
+  };
+  if (replyTo) {
+    params.reply_to = { _: "inputReplyToMessage", reply_to_msg_id: Number(replyTo) };
+  }
+  await safeApiCall("messages.sendMessage", params);
+  lux.ui.toast("Anti-Mute [sched]: выброс сервером через 10с");
+}
+
+async function sendViaSurvivingEdit(peerId, inputPeer, text, appendMode = false) {
   try {
-    const recent = await lux.messages.history(peer.id, { limit: 35 });
-    const survivor = recent.find((m) => m && m.out && typeof m.text === "string" && m.text.length > 0);
+    const recent = await lux.messages.history(peerId, { limit: 45 });
+    const survivor = recent.find(
+      (m) => m && m.out && typeof m.text === "string" && m.text.trim().length > 0
+    );
     if (survivor) {
-      const resolved = await resolveInputPeer(peer);
+      const nextText = appendMode
+        ? `${survivor.text}\n${text}`.slice(-4000)
+        : text;
       await safeApiCall("messages.editMessage", {
-        peer: resolved.inputPeer,
+        peer: inputPeer,
         id: Number(survivor.id),
-        message: text
+        message: nextText
       });
       return Number(survivor.id);
     }
   } catch (_) {}
-
-  return await sendRawTrackedMessage(peer, text, replyTo);
+  return null;
 }
 
-function triggerAntiMuteRecovery(trackKey, entry) {
-  if (!entry || entry.recovering) return;
-  if (entry.retries >= 5 || Date.now() - entry.ts > 60000) {
-    sentMessageCache.delete(trackKey);
-    return;
-  }
-
-  entry.recovering = true;
-  const nextAttempt = entry.retries + 1;
-  const backoffMs = 300 * nextAttempt;
-
-  setTimeout(async () => {
+async function fireAntiMuteBurst(entry, burstCount = 10) {
+  lux.ui.toast(`Anti-Mute: снос обнаружен — пробиваю (${burstCount}x)...`);
+  for (let i = 0; i < burstCount; i++) {
     try {
-      const payload = mutateInvisible(entry.text);
       const params = {
         peer: entry.inputPeer,
-        message: payload,
+        message: mutateInvisible(entry.text),
+        silent: i > 0,
         random_id: Math.floor(Math.random() * 2147483647) + 1
       };
       if (entry.replyTo) {
         params.reply_to = { _: "inputReplyToMessage", reply_to_msg_id: Number(entry.replyTo) };
       }
-
-      const res = await safeApiCall("messages.sendMessage", params);
-      const newId = extractSentMsgId(res);
-
-      sentMessageCache.delete(trackKey);
-      if (newId) {
-        const newKey = makeMsgTrackKey(entry.peerId, newId);
-        const newEntry = {
-          peerId: entry.peerId,
-          inputPeer: entry.inputPeer,
-          text: entry.text,
-          replyTo: entry.replyTo,
-          retries: nextAttempt,
-          ts: Date.now(),
-          recovering: false
-        };
-        sentMessageCache.set(newKey, newEntry);
-
-        const earlyTs = earlyDeletedIds.get(newKey);
-        if (earlyTs && Date.now() - earlyTs < 5000) {
-          earlyDeletedIds.delete(newKey);
-          triggerAntiMuteRecovery(newKey, newEntry);
-        }
-      }
-    } catch (_) {
-      sentMessageCache.delete(trackKey);
+      await lux.api.call("messages.sendMessage", params);
+      if (i + 1 < burstCount) await sleep(95);
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      if (/FLOOD_WAIT/i.test(msg)) break;
     }
-  }, backoffMs);
+  }
 }
 
-async function trackOutgoingForAntiMute(peer, msgId, text, replyTo = null) {
-  if (!peer || !msgId || !text) return;
-  const key = makeMsgTrackKey(peer.id, msgId);
+function triggerAntiMuteRecovery(trackKey, entry) {
+  if (!entry || entry.recovering) return;
+  if (entry.retries >= 2 || Date.now() - entry.ts > 45000) {
+    sentMessageCache.delete(trackKey);
+    return;
+  }
+
+  entry.recovering = true;
+  const attempt = entry.retries + 1;
+  sentMessageCache.delete(trackKey);
+
+  setTimeout(async () => {
+    try {
+      if (entry.mode === "burst") {
+        await fireAntiMuteBurst(entry, 12);
+        return;
+      }
+
+      // 1-й шаг smart: пробуем перенести текст в любое старое выжившее сообщение (не триггерит onNewMessage у врага)
+      if (attempt === 1) {
+        const editedId = await sendViaSurvivingEdit(entry.peerId, entry.inputPeer, entry.text, false);
+        if (editedId) {
+          lux.ui.toast(`Anti-Mute: доставлено через edit в #${editedId}`);
+          return;
+        }
+
+        // Если выживших сообщений в чате нет — кидаем отложку + залп, чтобы выбить FloodWait на удаление у врага
+        try {
+          await safeApiCall("messages.sendMessage", {
+            peer: entry.inputPeer,
+            message: mutateInvisible(entry.text),
+            schedule_date: Math.floor(Date.now() / 1000) + 10,
+            random_id: Math.floor(Math.random() * 2147483647) + 1
+          });
+        } catch (_) {}
+
+        await fireAntiMuteBurst(entry, 10);
+      }
+    } catch (_) {}
+  }, 180);
+}
+
+function registerTrackedMessage(peerId, inputPeer, msgId, text, replyTo, mode) {
+  if (!peerId || !msgId || !text) return;
+  const key = makeMsgTrackKey(peerId, msgId);
   if (sentMessageCache.has(key)) return;
 
   if (sentMessageCache.size > 300) {
@@ -362,19 +396,12 @@ async function trackOutgoingForAntiMute(peer, msgId, text, replyTo = null) {
     sentMessageCache.delete(oldestKey);
   }
 
-  let inputPeer = null;
-  try {
-    const resolved = await resolveInputPeer(peer);
-    inputPeer = resolved.inputPeer;
-  } catch (_) {
-    return;
-  }
-
   const entry = {
-    peerId: String(peer.id),
+    peerId: String(peerId),
     inputPeer,
     text: String(text),
     replyTo: replyTo ? Number(replyTo) : null,
+    mode,
     retries: 0,
     ts: Date.now(),
     recovering: false
@@ -385,6 +412,29 @@ async function trackOutgoingForAntiMute(peer, msgId, text, replyTo = null) {
   if (earlyTs && Date.now() - earlyTs < 5000) {
     earlyDeletedIds.delete(key);
     triggerAntiMuteRecovery(key, entry);
+  }
+}
+
+async function handleAntiMuteSend(peer, text, replyTo, mode) {
+  if (mode === "sched") {
+    await sendScheduledBypass(peer, text, replyTo);
+    return;
+  }
+
+  if (mode === "edit" || mode === "append") {
+    const resolved = await resolveInputPeer(peer);
+    const editedId = await sendViaSurvivingEdit(peer.id, resolved.inputPeer, text, mode === "append");
+    if (editedId) {
+      lux.ui.toast(`Anti-Mute [${mode}]: обновлено #${editedId}`);
+      return;
+    }
+    lux.ui.toast("Нет старого соо для edit — шлю через smart");
+  }
+
+  // Отправляем с невидимой entity (обход плагинов, слушающих только updateShortMessage)
+  const { msgId, inputPeer } = await sendWithEntitySwitch(peer, text, replyTo, true);
+  if (msgId) {
+    registerTrackedMessage(peer.id, inputPeer, msgId, text, replyTo, mode);
   }
 }
 
@@ -405,18 +455,19 @@ async function handleAntiMuteCommand(peer, rawArgs) {
 
   let targetId = peer ? String(peer.id) : "";
   let explicitMode = null;
+  const validModes = new Set(["off", "smart", "edit", "append", "sched", "burst", "on"]);
 
   for (const p of parts) {
     const low = p.toLowerCase();
-    if (low === "off" || low === "edit" || low === "resend" || low === "on") {
-      explicitMode = low === "on" ? "resend" : low;
+    if (validModes.has(low)) {
+      explicitMode = low === "on" ? "smart" : low;
     } else if (/^-?\d+$/.test(p)) {
       targetId = p;
     }
   }
 
   if (!targetId) {
-    lux.ui.toast("Формат: /antimute [resend|edit|off|list] [chat_id]");
+    lux.ui.toast("Формат: /antimute [smart|edit|append|sched|burst|off|list]");
     return;
   }
 
@@ -438,8 +489,8 @@ async function handleAntiMuteCommand(peer, rawArgs) {
     setAntiMuteMode(targetId, null);
     lux.ui.toast(`Антимут выключен: ${targetId}`);
   } else {
-    setAntiMuteMode(targetId, "resend");
-    lux.ui.toast(`Антимут [resend] включён: ${targetId}`);
+    setAntiMuteMode(targetId, "smart");
+    lux.ui.toast(`Антимут [smart] включён: ${targetId}`);
   }
 }
 
@@ -1705,15 +1756,8 @@ lux.on("beforeSend", ({ peer, text, replyTo }) => {
       return false;
     }
 
-    if (antiMuteMode === "edit") {
-      sendViaSurvivingEdit(peer, text, replyTo).catch((e) => {
-        lux.ui.toast(`Ошибка Anti-Mute edit: ${e && e.message ? e.message : e}`);
-      });
-      return false;
-    }
-
-    if (antiMuteMode === "resend") {
-      sendRawTrackedMessage(peer, text, replyTo).catch((e) => {
+    if (antiMuteMode) {
+      handleAntiMuteSend(peer, text, replyTo, antiMuteMode).catch((e) => {
         lux.ui.toast(`Ошибка Anti-Mute: ${e && e.message ? e.message : e}`);
       });
       return false;
@@ -2001,7 +2045,7 @@ lux.ui.addCommand({
 
 lux.ui.addCommand({
   name: "antimute",
-  description: "Bypass client plugin mutes (/antimute [resend|edit|off|list] [id])",
+  description: "Bypass plugin mutes (/antimute [smart|edit|append|sched|burst|off|list])",
   async handler({ peer, args }) {
     await handleAntiMuteCommand(peer, args);
   }
