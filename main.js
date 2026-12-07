@@ -1,4 +1,4 @@
-\const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pendingTempMessages = new Map();
 const recentGroupMsgs = new Map();
 const parsedRosters = new Map();
